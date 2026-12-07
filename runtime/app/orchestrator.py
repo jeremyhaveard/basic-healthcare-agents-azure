@@ -1,0 +1,255 @@
+"""Orchestrator: discovers agents via their Agent Cards and calls them over A2A.
+
+It plans which agents to call (LLM tool-calling, or keyword rules in mock
+mode), runs EHR first when patient context is needed, fans out to the other
+agents in parallel with that context attached as an A2A data part, and
+synthesizes the final answer. Every A2A request and streamed event is
+reported through ``emit`` so the UI can show a live protocol trace.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+from google.protobuf.json_format import MessageToDict
+
+from a2a.client import ClientConfig, ClientFactory
+from a2a.client.card_resolver import parse_agent_card
+from a2a.helpers.proto_helpers import new_data_part, new_text_part
+from a2a.types import AgentCard, Message, Role, SendMessageRequest
+from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
+
+from app.config import get_settings
+from app.llm import get_llm
+
+log = logging.getLogger(__name__)
+
+AGENT_SLUGS = ["ehr", "trials", "pophealth"]
+Emit = Callable[[dict[str, Any]], Awaitable[None]]
+
+ORCHESTRATOR_PROMPT = """You are the orchestrator of a healthcare multi-agent demo. You do not answer
+from your own knowledge: you delegate to specialist agents (tools) and then synthesize their answers.
+
+Guidelines:
+- If the question is about a specific patient, call the EHR agent FIRST, then pass the relevant facts
+  (age, sex, conditions, county, FIPS) in your questions to the other agents.
+- Call independent agents in parallel (multiple tool calls in one turn).
+- Ask each agent a focused, self-contained question.
+- Final answer: concise markdown with a short section per topic, keeping key numbers, tables and
+  NCT links from the agents. Note that patient data is synthetic and this is not medical advice."""
+
+
+@dataclass
+class AgentCallResult:
+    slug: str
+    text: str = ""
+    data: dict[str, Any] | None = None
+    state: str = ""
+    task_id: str = ""
+
+
+@dataclass
+class RegisteredAgent:
+    slug: str
+    card: AgentCard
+    card_json: dict[str, Any]
+    client: Any = field(default=None, repr=False)
+
+
+class Orchestrator:
+    def __init__(self) -> None:
+        self._agents: dict[str, RegisteredAgent] = {}
+        self._lock = asyncio.Lock()
+        self._http = httpx.AsyncClient(timeout=httpx.Timeout(120, connect=10))
+
+    # ----------------------------------------------------------- discovery
+    async def agents(self) -> dict[str, RegisteredAgent]:
+        """Lazily fetch each agent's Agent Card over HTTP and build an A2A client from it."""
+        async with self._lock:
+            if len(self._agents) == len(AGENT_SLUGS):
+                return self._agents
+            base = get_settings().a2a_base_url.rstrip("/")
+            factory = ClientFactory(ClientConfig(streaming=True, httpx_client=self._http))
+            for slug in AGENT_SLUGS:
+                if slug in self._agents:
+                    continue
+                url = f"{base}/agents/{slug}{AGENT_CARD_WELL_KNOWN_PATH}"
+                resp = await self._http.get(url)
+                resp.raise_for_status()
+                card_json = resp.json()
+                card = parse_agent_card(card_json)
+                self._agents[slug] = RegisteredAgent(slug, card, card_json, factory.create(card))
+                log.info("Discovered agent %s at %s", card.name, url)
+            return self._agents
+
+    # ------------------------------------------------------------ A2A call
+    async def call_agent(self, slug: str, text: str, data: dict[str, Any] | None, emit: Emit,
+                         context_id: str | None = None) -> AgentCallResult:
+        agent = (await self.agents())[slug]
+        parts = [new_text_part(text)]
+        if data:
+            parts.append(new_data_part(json.loads(json.dumps(data, default=str))))
+        message = Message(role=Role.ROLE_USER, message_id=uuid.uuid4().hex, parts=parts,
+                          context_id=context_id or "")
+        request = SendMessageRequest(message=message)
+        await emit({"type": "a2a_request", "agent": slug, "agent_name": agent.card.name,
+                    "method": "SendStreamingMessage", "payload": MessageToDict(request)})
+
+        result = AgentCallResult(slug=slug)
+        async for event in agent.client.send_message(request):
+            kind = event.WhichOneof("payload")
+            raw = MessageToDict(event)
+            summary: dict[str, Any] = {"type": "a2a_event", "agent": slug, "kind": kind, "payload": raw}
+            if kind == "task":
+                result.task_id = event.task.id
+                result.state = _state(event.task.status.state)
+                for artifact in event.task.artifacts:
+                    _collect_parts(result, artifact.parts)
+            elif kind == "status_update":
+                result.task_id = event.status_update.task_id
+                result.state = _state(event.status_update.status.state)
+                summary["state"] = result.state
+                summary["text"] = " ".join(p.text for p in event.status_update.status.message.parts if p.text)
+            elif kind == "artifact_update":
+                _collect_parts(result, event.artifact_update.artifact.parts)
+                summary["text"] = f"artifact '{event.artifact_update.artifact.name}'"
+            elif kind == "message":
+                _collect_parts(result, event.message.parts)
+            await emit(summary)
+        await emit({"type": "agent_result", "agent": slug, "agent_name": agent.card.name,
+                    "state": result.state, "text": result.text, "data": result.data})
+        return result
+
+    # ------------------------------------------------------------ routing
+    async def run(self, query: str, emit: Emit, target: str = "auto") -> str:
+        await self.agents()
+        if target in AGENT_SLUGS:
+            await emit({"type": "plan", "agents": [target], "reason": "Direct call selected in UI"})
+            res = await self.call_agent(target, query, None, emit)
+            return res.text
+        llm = get_llm()
+        if llm is None:
+            return await self._run_mock(query, emit)
+        return await self._run_llm(llm, query, emit)
+
+    async def _fan_out(self, calls: list[tuple[str, str]], data, emit: Emit) -> list[AgentCallResult]:
+        results = await asyncio.gather(
+            *(self.call_agent(slug, q, data, emit) for slug, q in calls), return_exceptions=True)
+        out = []
+        for (slug, _q), r in zip(calls, results):
+            if isinstance(r, Exception):
+                log.exception("A2A call to %s failed", slug, exc_info=r)
+                await emit({"type": "error", "agent": slug, "message": str(r)})
+                out.append(AgentCallResult(slug=slug, text=f"_{slug} agent failed: {r}_", state="failed"))
+            else:
+                out.append(r)
+        return out
+
+    async def _run_mock(self, query: str, emit: Emit) -> str:
+        q = query.lower()
+        wants = {
+            "ehr": bool(re.search(r"patient|claim|cost|medication|condition|lab|encounter|history|"
+                                  r"[0-9a-f]{8}-[0-9a-f]{4}", q)) or _looks_like_name(query),
+            "trials": bool(re.search(r"trial|study|studies|protocol|nct\d|eligib|enrol|recruit", q)),
+            "pophealth": bool(re.search(r"county|prevalence|census|cdc|demograph|population|fips|"
+                                        r"state average|compare|social|income|poverty", q)),
+        }
+        if not any(wants.values()):
+            wants["pophealth"] = True
+        selected = [s for s in AGENT_SLUGS if wants[s]]
+        await emit({"type": "plan", "agents": selected,
+                    "reason": "Keyword routing (mock mode: no LLM configured)"})
+
+        results: list[AgentCallResult] = []
+        context = None
+        if wants["ehr"]:
+            ehr = (await self._fan_out([("ehr", query)], None, emit))[0]
+            results.append(ehr)
+            context = ehr.data if ehr.data and ehr.data.get("type") == "patient_context" else None
+        others = [(s, query) for s in ("trials", "pophealth") if wants[s]]
+        if others:
+            results += await self._fan_out(others, context, emit)
+
+        titles = {"ehr": "🩺 Patient record & claims", "trials": "🧪 Clinical trials",
+                  "pophealth": "📊 Population health"}
+        sections = [f"## {titles[r.slug]}\n\n{r.text}" for r in results]
+        sections.append("---\n_Synthetic data for demonstration only — not medical advice._")
+        return "\n\n".join(sections)
+
+    async def _run_llm(self, llm, query: str, emit: Emit) -> str:
+        agents = await self.agents()
+        tools = []
+        for slug, a in agents.items():
+            skills = "; ".join(f"{s.name}: {s.description}" for s in a.card.skills)
+            tools.append({"type": "function", "function": {
+                "name": f"ask_{slug}",
+                "description": f"{a.card.name}. {a.card.description} Skills: {skills}",
+                "parameters": {"type": "object", "properties": {"question": {"type": "string"}},
+                               "required": ["question"]}}})
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": ORCHESTRATOR_PROMPT},
+            {"role": "user", "content": query},
+        ]
+        patient_context = None
+        planned = False
+        for _ in range(4):
+            reply = await llm.chat(messages, tools)
+            if not reply.tool_calls:
+                return reply.content or ""
+            calls = [(tc, tc.name.removeprefix("ask_")) for tc in reply.tool_calls]
+            if not planned:
+                await emit({"type": "plan", "agents": [s for _, s in calls], "reason": "LLM routing"})
+                planned = True
+            messages.append(reply.raw_message)
+            results = await self._fan_out(
+                [(slug, tc.arguments.get("question", query)) for tc, slug in calls],
+                patient_context, emit)
+            for (tc, _slug), res in zip(calls, results):
+                if res.data and res.data.get("type") == "patient_context":
+                    patient_context = res.data
+                messages.append({"role": "tool", "tool_call_id": tc.id, "content": res.text[:12000]})
+        reply = await llm.chat(messages)
+        return reply.content or ""
+
+
+def _collect_parts(result: AgentCallResult, parts) -> None:
+    for p in parts:
+        if p.text:
+            result.text = p.text
+        elif p.HasField("data"):
+            value = MessageToDict(p.data)
+            if isinstance(value, dict):
+                result.data = value
+
+
+def _state(value: int) -> str:
+    from a2a.types import TaskState
+
+    return TaskState.Name(value).removeprefix("TASK_STATE_").lower()
+
+
+def _looks_like_name(text: str) -> bool:
+    """Two consecutive capitalised words that aren't sentence boilerplate (mock routing only)."""
+    stop = {"What", "Which", "How", "Find", "Show", "Compare", "Summarize", "The", "County", "Massachusetts"}
+    for a, b in re.findall(r"\b([A-Z][a-z]+)\s+([A-Z][a-z]+)\b", text):
+        if a not in stop and b not in stop:
+            return True
+    return False
+
+
+_orchestrator: Orchestrator | None = None
+
+
+def get_orchestrator() -> Orchestrator:
+    global _orchestrator
+    if _orchestrator is None:
+        _orchestrator = Orchestrator()
+    return _orchestrator

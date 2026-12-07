@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+runtime/data/
+.env
+
+# Node
+node_modules/
+ui/dist/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+.terraform.lock.hcl.bak
+crash.log
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/
+
+# Terraform backend config (environment-specific)
+infra/backend.hcl
+infra/tfplan
+*.tfplan
+.deploy-tag

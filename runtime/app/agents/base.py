@@ -1,0 +1,165 @@
+"""Shared agent building blocks: tools, the LLM tool-calling loop, and mock mode."""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from app.llm import get_llm
+
+log = logging.getLogger(__name__)
+
+# Called by agents to report progress; becomes an A2A "working" status update.
+Emit = Callable[[str], Awaitable[None]]
+
+MAX_TOOL_ROUNDS = 6
+MAX_TOOL_RESULT_CHARS = 12_000
+
+
+@dataclass
+class Tool:
+    name: str
+    description: str
+    parameters: dict[str, Any]
+    fn: Callable[..., Awaitable[Any]]
+
+    def schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters,
+            },
+        }
+
+
+@dataclass
+class Skill:
+    id: str
+    name: str
+    description: str
+    examples: list[str] = field(default_factory=list)
+    tags: list[str] = field(default_factory=list)
+
+
+@dataclass
+class AgentResult:
+    text: str
+    data: dict[str, Any] | None = None
+
+
+@dataclass
+class PlannedCall:
+    """A tool call chosen by mock mode (no LLM)."""
+
+    tool: str
+    args: dict[str, Any]
+
+
+class HealthAgent:
+    """Base class for the three domain agents.
+
+    Subclasses define ``tools`` and ``system_prompt``. With an LLM, the model picks
+    tools in a loop. Without one (mock mode), ``mock_plan`` picks the tools and
+    ``mock_answer`` formats the results.
+    """
+
+    slug: str = ""
+    name: str = ""
+    description: str = ""
+    system_prompt: str = ""
+    skills: list[Skill] = []
+
+    def __init__(self) -> None:
+        self.tools: dict[str, Tool] = {t.name: t for t in self.build_tools()}
+
+    # --- to override -------------------------------------------------------
+    def build_tools(self) -> list[Tool]:
+        raise NotImplementedError
+
+    async def mock_plan(self, query: str, data: dict[str, Any] | None = None) -> list[PlannedCall]:
+        raise NotImplementedError
+
+    async def mock_answer(self, query: str, results: list[tuple[PlannedCall, Any]]) -> str:
+        raise NotImplementedError
+
+    def structured_output(self, results: list[tuple[str, dict[str, Any], Any]]) -> dict[str, Any] | None:
+        """Optional machine-readable result, sent as an A2A data part next to the text."""
+        return None
+
+    # --- runtime -----------------------------------------------------------
+    async def call_tool(
+        self, name: str, args: dict[str, Any], emit: Emit, record: list | None = None
+    ) -> Any:
+        tool = self.tools.get(name)
+        if tool is None:
+            return {"error": f"unknown tool {name}"}
+        await emit(f"Calling tool `{name}`({_short(args)})")
+        try:
+            result = await tool.fn(**args)
+        except Exception as exc:  # tools hit external APIs; report, don't crash
+            log.exception("tool %s failed", name)
+            result = {"error": f"{type(exc).__name__}: {exc}"}
+        if record is not None:
+            record.append((name, args, result))
+        return result
+
+    async def run(self, query: str, emit: Emit, data: dict[str, Any] | None = None) -> AgentResult:
+        """Runs the agent. ``data`` is optional structured context (A2A data parts)."""
+        llm = get_llm()
+        record: list[tuple[str, dict[str, Any], Any]] = []
+        if llm is None:
+            text = await self._run_mock(query, emit, record, data)
+        else:
+            text = await self._run_llm(llm, query, emit, record, data)
+        return AgentResult(text=text, data=self.structured_output(record))
+
+    async def _run_mock(self, query: str, emit: Emit, record: list, data=None) -> str:
+        plan = await self.mock_plan(query, data)
+        results = []
+        for call in plan:
+            results.append((call, await self.call_tool(call.tool, call.args, emit, record)))
+        return await self.mock_answer(query, results)
+
+    async def _run_llm(self, llm, query: str, emit: Emit, record: list, data=None) -> str:
+        if data:
+            query = (f"{query}\n\nStructured context from other agents (JSON):\n"
+                     f"{json.dumps(data, default=str)}")
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self.system_prompt},
+            {"role": "user", "content": query},
+        ]
+        schemas = [t.schema() for t in self.tools.values()]
+        for _ in range(MAX_TOOL_ROUNDS):
+            reply = await llm.chat(messages, schemas)
+            if not reply.tool_calls:
+                return reply.content or ""
+            messages.append(reply.raw_message)
+            for call in reply.tool_calls:
+                result = await self.call_tool(call.name, call.arguments, emit, record)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "content": json.dumps(result, default=str)[:MAX_TOOL_RESULT_CHARS],
+                    }
+                )
+        messages.append({"role": "user", "content": "Summarize what you found so far."})
+        reply = await llm.chat(messages)
+        return reply.content or ""
+
+
+def _short(args: dict[str, Any]) -> str:
+    text = ", ".join(f"{k}={v!r}" for k, v in args.items())
+    return text if len(text) < 120 else text[:117] + "..."
+
+
+def md_table(headers: list[str], rows: list[list[Any]]) -> str:
+    lines = ["| " + " | ".join(headers) + " |", "|" + "---|" * len(headers)]
+    lines += ["| " + " | ".join("" if v is None else str(v).replace("|", "/") for v in row) + " |"
+              for row in rows]
+    return "\n".join(lines)

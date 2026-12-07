@@ -1,0 +1,7 @@
+# Copy to backend.hcl after running scripts/bootstrap-state.sh
+resource_group_name  = "rg-hca2a-tfstate"
+storage_account_name = "sthca2atfstateXXXXX"
+container_name       = "tfstate"
+key                  = "healthcare-a2a-demo.tfstate"
+subscription_id      = "00000000-0000-0000-0000-000000000000"
+use_azuread_auth     = true

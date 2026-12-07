@@ -1,0 +1,32 @@
+[project]
+name = "healthcare-agent-runtime"
+version = "0.1.0"
+description = "A2A healthcare agent runtime: orchestrator + clinical trial, population health and EHR/claims agents"
+requires-python = ">=3.12"
+dependencies = [
+    "a2a-sdk[fastapi,http-server]==1.4.0",
+    "azure-identity>=1.27.1",
+    "azure-monitor-opentelemetry>=1.8.12",
+    "fastapi>=0.165.2",
+    "httpx>=0.29.0",
+    "openai>=3.66.0",
+    "pydantic-settings>=2.16.4",
+    "pypdf>=7.3.0",
+    "python-multipart>=0.0.34",
+    "uvicorn[standard]>=0.56.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["."]

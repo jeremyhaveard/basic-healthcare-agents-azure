@@ -1,0 +1,18 @@
+# Local dev with containers: docker compose up --build  ->  http://localhost:8080
+# (No Easy Auth locally: the runtime treats you as "local developer".)
+services:
+  runtime:
+    build: ./runtime
+    env_file:
+      - path: ./runtime/.env
+        required: false
+    environment:
+      A2A_BASE_URL: http://localhost:8000
+    ports: ["8000:8000"]
+
+  ui:
+    build: ./ui
+    environment:
+      RUNTIME_URL: http://runtime:8000
+    ports: ["8080:8080"]
+    depends_on: [runtime]

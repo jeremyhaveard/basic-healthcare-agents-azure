@@ -1,0 +1,104 @@
+// Typed client for the agent runtime's /api endpoints.
+
+export interface AgentSkill {
+  id: string
+  name: string
+  description: string
+  examples?: string[]
+  tags?: string[]
+}
+
+export interface AgentCard {
+  name: string
+  description: string
+  version: string
+  supportedInterfaces: { url: string; protocolBinding: string; protocolVersion?: string }[]
+  capabilities: { streaming?: boolean; pushNotifications?: boolean }
+  defaultInputModes: string[]
+  defaultOutputModes: string[]
+  skills: AgentSkill[]
+}
+
+export interface AgentInfo {
+  slug: string
+  card: AgentCard
+}
+
+export interface Me {
+  name: string
+  authenticated: boolean
+}
+
+export interface Health {
+  status: string
+  llm_provider: string
+  ehr_db: boolean
+}
+
+/** Events streamed from /api/chat (server-sent events). */
+export type ChatEvent =
+  | { type: 'plan'; agents: string[]; reason: string }
+  | { type: 'a2a_request'; agent: string; agent_name: string; method: string; payload: unknown }
+  | { type: 'a2a_event'; agent: string; kind: string; state?: string; text?: string; payload: unknown }
+  | { type: 'agent_result'; agent: string; agent_name: string; state: string; text: string; data?: unknown }
+  | { type: 'answer'; text: string }
+  | { type: 'error'; message: string; agent?: string }
+  | { type: 'done' }
+
+async function getJson<T>(url: string): Promise<T> {
+  const res = await fetch(url, { credentials: 'include' })
+  if (!res.ok) throw new Error(`${url}: ${res.status} ${await res.text()}`)
+  return res.json() as Promise<T>
+}
+
+export const api = {
+  me: () => getJson<Me>('/api/me'),
+  health: () => getJson<Health>('/api/health'),
+  agents: () => getJson<AgentInfo[]>('/api/agents'),
+
+  async uploadProtocol(file: File): Promise<{ doc_id: string; filename: string; pages: number }> {
+    const body = new FormData()
+    body.append('file', file)
+    const res = await fetch('/api/protocols', { method: 'POST', body, credentials: 'include' })
+    if (!res.ok) throw new Error((await res.json().catch(() => null))?.detail ?? res.statusText)
+    return res.json()
+  },
+
+  /** POST a chat message and invoke onEvent for every SSE event until the stream ends. */
+  async chat(
+    req: { message: string; target: string; protocol_doc_id?: string },
+    onEvent: (e: ChatEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+      credentials: 'include',
+      signal,
+    })
+    if (!res.ok || !res.body) throw new Error(`Chat failed: ${res.status} ${await res.text()}`)
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+    let buffer = ''
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += value
+      let idx
+      while ((idx = buffer.indexOf('\n\n')) >= 0) {
+        const chunk = buffer.slice(0, idx)
+        buffer = buffer.slice(idx + 2)
+        for (const line of chunk.split('\n')) {
+          if (line.startsWith('data: ')) onEvent(JSON.parse(line.slice(6)) as ChatEvent)
+        }
+      }
+    }
+  },
+}
+
+export const AGENT_STYLES: Record<string, { label: string; color: string; dot: string; icon: string }> = {
+  orchestrator: { label: 'Orchestrator', color: 'text-slate-700 bg-slate-100 border-slate-300', dot: 'bg-slate-500', icon: '🧭' },
+  ehr: { label: 'EHR & Claims', color: 'text-sky-800 bg-sky-50 border-sky-200', dot: 'bg-sky-500', icon: '🩺' },
+  trials: { label: 'Clinical Trials', color: 'text-violet-800 bg-violet-50 border-violet-200', dot: 'bg-violet-500', icon: '🧪' },
+  pophealth: { label: 'Census & CDC', color: 'text-emerald-800 bg-emerald-50 border-emerald-200', dot: 'bg-emerald-500', icon: '📊' },
+}

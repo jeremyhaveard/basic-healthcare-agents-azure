@@ -1,0 +1,102 @@
+import { useEffect, useRef, useState } from 'react'
+import { AGENT_STYLES, api, type AgentInfo, type ChatEvent, type Health, type Me } from './api'
+import { AgentPanel } from './components/AgentPanel'
+import { Chat, type ChatMessage } from './components/Chat'
+import { TracePanel, type TraceEntry } from './components/TracePanel'
+
+let nextId = 1
+
+export default function App() {
+  const [me, setMe] = useState<Me | null>(null)
+  const [health, setHealth] = useState<Health | null>(null)
+  const [agents, setAgents] = useState<AgentInfo[]>([])
+  const [agentError, setAgentError] = useState<string>()
+  const [target, setTarget] = useState('auto')
+  const [messages, setMessages] = useState<ChatMessage[]>([])
+  const [trace, setTrace] = useState<TraceEntry[]>([])
+  const [draft, setDraft] = useState('')
+  const [busy, setBusy] = useState(false)
+  const abortRef = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    api.me().then(setMe).catch(() => setMe(null))
+    api.health().then(setHealth).catch(() => setHealth(null))
+    api.agents().then(setAgents).catch((e) => setAgentError(`Could not load agents: ${e.message}`))
+  }, [])
+
+  function patchAssistant(id: number, fn: (m: ChatMessage) => ChatMessage) {
+    setMessages((ms) => ms.map((m) => (m.id === id ? fn(m) : m)))
+  }
+
+  async function send(text: string, protocolDocId?: string) {
+    const userMsg: ChatMessage = { id: nextId++, role: 'user', text, target }
+    const reply: ChatMessage = { id: nextId++, role: 'assistant', text: '', pending: true, status: ['Discovering agents…'] }
+    setMessages((ms) => [...ms, userMsg, reply])
+    setTrace([])
+    setDraft('')
+    setBusy(true)
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
+
+    const onEvent = (e: ChatEvent) => {
+      setTrace((t) => [...t, { id: nextId++, at: Date.now(), event: e }])
+      const label = (slug: string) => `${AGENT_STYLES[slug]?.icon ?? ''} ${AGENT_STYLES[slug]?.label ?? slug}`
+      switch (e.type) {
+        case 'plan':
+          patchAssistant(reply.id, (m) => ({ ...m, status: [...(m.status ?? []), `Routing to ${e.agents.map(label).join(', ')}`] }))
+          break
+        case 'a2a_event':
+          if (e.text && e.kind === 'status_update')
+            patchAssistant(reply.id, (m) => ({ ...m, status: [...(m.status ?? []), `${label(e.agent)}: ${e.text}`] }))
+          break
+        case 'agent_result':
+          patchAssistant(reply.id, (m) => ({ ...m, status: [...(m.status ?? []), `${label(e.agent)} finished (${e.state})`] }))
+          break
+        case 'answer':
+          patchAssistant(reply.id, (m) => ({ ...m, text: e.text }))
+          break
+        case 'error':
+          patchAssistant(reply.id, (m) => ({ ...m, error: e.message }))
+          break
+      }
+    }
+
+    try {
+      await api.chat({ message: text, target, protocol_doc_id: protocolDocId }, onEvent, ctrl.signal)
+    } catch (err) {
+      if (!ctrl.signal.aborted) patchAssistant(reply.id, (m) => ({ ...m, error: String(err) }))
+    } finally {
+      patchAssistant(reply.id, (m) => ({ ...m, pending: false, text: m.text || (ctrl.signal.aborted ? '_Stopped._' : m.text) }))
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="flex h-screen flex-col overflow-hidden">
+      <header className="flex items-center gap-4 border-b border-slate-200 bg-white px-5 py-3">
+        <div>
+          <h1 className="text-base font-semibold">Healthcare A2A Agent Demo</h1>
+          <p className="text-xs text-slate-500">Orchestrator + 3 specialist agents on Azure Container Apps</p>
+        </div>
+        {health && (
+          <span className={`rounded-full px-2 py-0.5 text-[11px] ${health.llm_provider === 'mock' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'}`}
+            title={health.llm_provider === 'mock' ? 'No LLM configured: agents use deterministic keyword routing' : 'Agents use Azure OpenAI'}>
+            LLM: {health.llm_provider === 'mock' ? 'mock (rules)' : 'Azure OpenAI'}
+          </span>
+        )}
+        <div className="ml-auto flex items-center gap-3 text-sm">
+          {me && <span className="text-slate-600">👤 {me.name}</span>}
+          {me?.authenticated && <a href="/.auth/logout" className="text-xs text-slate-500 underline">Sign out</a>}
+        </div>
+      </header>
+      <div role="note" className="bg-amber-50 px-5 py-1.5 text-center text-xs text-amber-900">
+        Demo only — all patient records are <strong>synthetic</strong> (Synthea). Nothing here is medical advice.
+      </div>
+      <div className="grid min-h-0 flex-1 grid-cols-[300px_minmax(0,1fr)_380px] grid-rows-[minmax(0,1fr)] overflow-hidden">
+        <AgentPanel agents={agents} target={target} onTarget={setTarget} onExample={setDraft} error={agentError} />
+        <Chat messages={messages} busy={busy} draft={draft} onDraft={setDraft} onSend={send} onStop={() => abortRef.current?.abort()} />
+        <TracePanel entries={trace} onClear={() => setTrace([])} />
+      </div>
+    </div>
+  )
+}

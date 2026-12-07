@@ -1,0 +1,14 @@
+# Copy to terraform.tfvars (git-ignored) and fill in.
+subscription_id = "00000000-0000-0000-0000-000000000000"
+prefix          = "hca2a"
+location        = "eastus2"
+openai_location = "eastus2"
+
+# Users (Entra object ids) allowed to sign in, besides you.
+demo_user_object_ids = []
+
+# Optional: free key from https://api.census.gov/data/key_signup.html
+# census_api_key = ""
+
+# Set true on demo day to avoid cold starts; false the rest of the time (scale to zero).
+demo_mode = false
