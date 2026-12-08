@@ -198,6 +198,10 @@ resource "azapi_resource" "ui_auth" {
           validation = {
             allowedAudiences = ["api://${azuread_application.ui.client_id}", azuread_application.ui.client_id]
           }
+          # Always show Entra's account picker so presenters can switch between demo users.
+          login = {
+            loginParameters = ["prompt=select_account"]
+          }
         }
       }
       login = {

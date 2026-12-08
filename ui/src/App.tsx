@@ -86,7 +86,7 @@ export default function App() {
         )}
         <div className="ml-auto flex items-center gap-3 text-sm">
           {me && <span className="text-slate-600">👤 {me.name}</span>}
-          {me?.authenticated && <a href="/.auth/logout" className="text-xs text-slate-500 underline">Sign out</a>}
+          {me?.authenticated && <a href="/.auth/logout?post_logout_redirect_uri=/" className="text-xs text-slate-500 underline" title="Sign out and pick another account">Switch user</a>}
         </div>
       </header>
       <div role="note" className="bg-amber-50 px-5 py-1.5 text-center text-xs text-amber-900">
