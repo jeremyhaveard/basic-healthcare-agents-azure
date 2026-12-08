@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { AGENT_STYLES, type ChatEvent, type LlmCallEvent } from '../api'
+import { AGENT_STYLES, type ChatEvent, type LlmCallEvent, type Me } from '../api'
+import { AgentCalls } from './AgentCalls'
 import { LlmCallDetail } from './LlmCallDetail'
 
 export interface TraceEntry {
@@ -13,7 +14,15 @@ function describe(e: ChatEvent): { agent: string; title: string; detail?: string
     case 'plan':
       return { agent: 'orchestrator', title: `Plan → ${e.agents.join(', ')}`, detail: e.reason }
     case 'a2a_request':
-      return { agent: e.agent, title: `→ ${e.method}`, detail: `to ${e.agent_name}${e.auth ? ` · ${e.auth}` : ''}` }
+      return {
+        agent: e.agent,
+        title: `→ ${e.method}`,
+        detail: [
+          `to ${e.agent_name}`,
+          e.as_user && `as ${e.as_user.name} (${e.as_user.roles.join(', ') || 'no role'})`,
+          e.auth,
+        ].filter(Boolean).join(' · '),
+      }
     case 'a2a_event':
       return {
         agent: e.agent,
@@ -28,6 +37,8 @@ function describe(e: ChatEvent): { agent: string; title: string; detail?: string
         title: `🔐 Identity: ${e.user.name}`,
         detail: `roles: ${e.user.roles.join(', ') || 'none'} · ${e.detail}`,
       }
+    case 'agent_auth':
+      return { agent: e.agent, title: `🔐 Agent validated token: ${e.name}`, detail: e.policy }
     case 'llm_call':
       return { agent: e.agent, title: `◆ LLM call · ${e.step}`, detail: llmSummary(e) }
     case 'answer':
@@ -49,8 +60,43 @@ function llmSummary(e: LlmCallEvent): string {
     .filter(Boolean).join(' · ')
 }
 
-export function TracePanel({ entries, onClear }: { entries: TraceEntry[]; onClear: () => void }) {
+/** Who the agents are called as: the claims the runtime validated from the Entra access token. */
+function CallingAs({ me }: { me: Me }) {
+  const [open, setOpen] = useState(false)
+  const expires = me.expires_at ? Math.round((me.expires_at * 1000 - Date.now()) / 60000) : null
+  return (
+    <div className="border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs">
+      <div className="flex items-center gap-2">
+        <span className="text-slate-500">Calling agents as</span>
+        <span className="font-medium text-slate-800">{me.name}</span>
+        {me.roles.length ? me.roles.map((r) => (
+          <span key={r} className="rounded-full bg-indigo-100 px-2 py-px text-[10px] text-indigo-800">{r}</span>
+        )) : <span className="rounded-full bg-red-100 px-2 py-px text-[10px] text-red-800">no role</span>}
+        <button className="ml-auto text-[11px] text-indigo-600 underline" onClick={() => setOpen(!open)} aria-expanded={open}>
+          {open ? 'hide' : 'claims'}
+        </button>
+      </div>
+      <p className="mt-0.5 text-[11px] text-slate-500">
+        {me.authenticated
+          ? 'Entra access token, validated by the runtime and forwarded as a Bearer token on every A2A call; each agent validates it again.'
+          : 'Local development identity: no sign-in configured, no token sent.'}
+      </p>
+      {open && (
+        <dl className="mt-1.5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-[11px] text-slate-600">
+          <dt>username</dt><dd className="break-all">{me.username || '—'}</dd>
+          <dt>object id (oid)</dt><dd className="break-all font-mono">{me.oid}</dd>
+          <dt>roles</dt><dd>{me.roles.join(', ') || 'none'}</dd>
+          <dt>scopes (scp)</dt><dd>{me.scopes.join(' ') || '—'}</dd>
+          {expires !== null && <><dt>token expires</dt><dd>in {expires} min</dd></>}
+        </dl>
+      )}
+    </div>
+  )
+}
+
+export function TracePanel({ entries, me, onClear }: { entries: TraceEntry[]; me?: Me | null; onClear: () => void }) {
   const [open, setOpen] = useState<number | null>(null)
+  const [view, setView] = useState<'calls' | 'timeline'>('calls')
   const start = entries[0]?.at ?? 0
 
   return (
@@ -58,17 +104,27 @@ export function TracePanel({ entries, onClear }: { entries: TraceEntry[]; onClea
       <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
         <div>
           <h2 className="text-sm font-semibold">A2A protocol trace</h2>
-          <p className="text-xs text-slate-500">JSON-RPC messages, task events and LLM calls, live</p>
+          <p className="text-xs text-slate-500">Who called which agent, how it was authorized, what it did</p>
         </div>
         <button onClick={onClear} className="text-xs text-slate-500 underline">Clear</button>
       </div>
-      <ol className="flex-1 overflow-y-auto p-3 text-xs" aria-live="polite">
+      {me && <CallingAs me={me} />}
+      <div className="flex gap-1 border-b border-slate-200 px-3 pt-2 text-xs" role="tablist">
+        {([['calls', 'Agent calls'], ['timeline', 'Timeline']] as const).map(([k, label]) => (
+          <button key={k} role="tab" aria-selected={view === k} onClick={() => setView(k)}
+            className={`rounded-t-md border-b-2 px-3 py-1.5 ${view === k ? 'border-indigo-600 font-medium text-indigo-700' : 'border-transparent text-slate-500 hover:text-slate-700'}`}>
+            {label}
+          </button>
+        ))}
+      </div>
+      {view === 'calls' && <div className="flex-1 overflow-y-auto" aria-live="polite"><AgentCalls entries={entries} /></div>}
+      <ol className={`flex-1 overflow-y-auto p-3 text-xs ${view === 'timeline' ? '' : 'hidden'}`} aria-live="polite">
         {entries.length === 0 && <li className="p-4 text-center text-slate-400">Send a message to see agent-to-agent traffic.</li>}
         {entries.map((t) => {
           const d = describe(t.event)
           const style = AGENT_STYLES[d.agent] ?? AGENT_STYLES.orchestrator
           const isLlm = t.event.type === 'llm_call'
-          const payload = isLlm ? t.event : t.event.type === 'auth' ? t.event.user : 'payload' in t.event ? t.event.payload : t.event.type === 'agent_result' ? t.event.data : undefined
+          const payload = isLlm ? t.event : t.event.type === 'auth' ? t.event.user : t.event.type === 'agent_auth' ? t.event : 'payload' in t.event ? t.event.payload : t.event.type === 'agent_result' ? t.event.data : undefined
           return (
             <li key={t.id} className="relative border-l-2 border-slate-200 pb-3 pl-4">
               <span className={`absolute -left-[5px] top-1 h-2 w-2 rounded-full ${style.dot}`} />

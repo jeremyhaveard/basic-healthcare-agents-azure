@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -105,10 +106,15 @@ class Orchestrator:
         # Forward the signed-in user's Entra token: the agent validates it and enforces access itself.
         user = current_user.get()
         headers = {"Authorization": f"Bearer {user.token}"} if user and user.token else {}
+        started = time.perf_counter()
         await emit({"type": "a2a_request", "agent": slug, "agent_name": agent.card.name,
                     "method": "SendStreamingMessage", "payload": MessageToDict(request),
+                    "url": agent.card.supported_interfaces[0].url,
+                    "question": text,
+                    "context_sent": _describe_context(data),
                     "auth": "Authorization: Bearer <Entra access token, forwarded>" if headers
-                            else "none (local dev identity)"})
+                            else "none (local dev identity)",
+                    "as_user": {"name": user.name, "roles": list(user.roles)} if user else None})
 
         result = AgentCallResult(slug=slug)
         call_context = ClientCallContext(service_parameters=headers) if headers else None
@@ -124,6 +130,10 @@ class Orchestrator:
             elif kind == "status_update":
                 result.task_id = event.status_update.task_id
                 result.state = _state(event.status_update.status.state)
+                auth_ctx = _data_part(event.status_update.status.message.parts, "auth_context")
+                if auth_ctx is not None:
+                    await emit({"type": "agent_auth", "agent": slug, "task_id": result.task_id, **auth_ctx})
+                    continue
                 llm_trace = _llm_trace(event.status_update.status.message.parts)
                 if llm_trace is not None:
                     # Shown as a dedicated LLM entry; the A2A envelope is still visible on it.
@@ -139,7 +149,9 @@ class Orchestrator:
                 _collect_parts(result, event.message.parts)
             await emit(summary)
         await emit({"type": "agent_result", "agent": slug, "agent_name": agent.card.name,
-                    "state": result.state, "text": result.text, "data": result.data})
+                    "state": result.state, "text": result.text, "data": result.data,
+                    "task_id": result.task_id,
+                    "duration_ms": round((time.perf_counter() - started) * 1000)})
         return result
 
     # ------------------------------------------------------------ routing
@@ -235,6 +247,29 @@ class Orchestrator:
                 messages.append({"role": "tool", "tool_call_id": tc.id, "content": res.text[:12000]})
         reply = await llm.chat(messages, trace=trace, step="summarize")
         return reply.content or ""
+
+
+def _data_part(parts, kind: str) -> dict[str, Any] | None:
+    for p in parts:
+        if p.HasField("data"):
+            value = MessageToDict(p.data)
+            if isinstance(value, dict) and value.get("type") == kind:
+                value.pop("type")
+                return value
+    return None
+
+
+def _describe_context(data: dict[str, Any] | None) -> str | None:
+    """One line describing the structured context (A2A data part) sent along with the question."""
+    if not data:
+        return None
+    if data.get("type") == "patient_context":
+        age = data.get("age")
+        age = int(age) if isinstance(age, (int, float)) else age  # A2A data parts carry numbers as floats
+        return (f"patient_context data part: {data.get('name')}, {age} y/o {data.get('gender')}, "
+                f"{data.get('county')} (FIPS {data.get('fips')}), "
+                f"{len(data.get('active_conditions') or [])} active conditions")
+    return f"data part with keys: {', '.join(sorted(data))}"
 
 
 def _llm_trace(parts) -> dict[str, Any] | None:

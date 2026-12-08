@@ -361,6 +361,16 @@ class EhrClaimsAgent(HealthAgent):
             "medication_spend": meds[0] if meds else {},
         }
 
+    def access_policy(self, user) -> str:
+        if user.has_role(ROLE_CLINICIAN):
+            panel = get_settings().clinician_panels.get(user.oid, get_settings().default_care_panel)
+            return (f"Clinician: full records, but only for patients on care-team panel '{panel}'. "
+                    "Other patients are treated as not found; searches report how many were withheld.")
+        if user.has_role(ROLE_RESEARCHER):
+            return ("Researcher: no patient-level records or name searches. Cohort questions return "
+                    f"de-identified aggregates; counts under {SMALL_CELL} are suppressed.")
+        return "No EHR role in token: every EHR tool is denied."
+
     # ------------------------------------------------------- structured output
     def structured_output(self, results):
         for name, _args, result in reversed(results):

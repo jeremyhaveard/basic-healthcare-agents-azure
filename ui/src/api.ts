@@ -73,9 +73,19 @@ export interface LlmCallEvent {
 /** Events streamed from /api/chat (server-sent events). */
 export type ChatEvent =
   | { type: 'plan'; agents: string[]; reason: string }
-  | { type: 'a2a_request'; agent: string; agent_name: string; method: string; payload: unknown; auth?: string }
+  | {
+      type: 'a2a_request'; agent: string; agent_name: string; method: string; payload: unknown; auth?: string
+      as_user?: { name: string; roles: string[] } | null
+      url?: string
+      question?: string
+      context_sent?: string | null
+    }
+  | (Me & { type: 'agent_auth'; agent: string; task_id: string; policy: string; validated: string })
   | { type: 'a2a_event'; agent: string; kind: string; state?: string; text?: string; payload: unknown }
-  | { type: 'agent_result'; agent: string; agent_name: string; state: string; text: string; data?: unknown }
+  | {
+      type: 'agent_result'; agent: string; agent_name: string; state: string; text: string; data?: unknown
+      task_id?: string; duration_ms?: number
+    }
   | LlmCallEvent
   | { type: 'auth'; user: Me; detail: string }
   | { type: 'answer'; text: string }

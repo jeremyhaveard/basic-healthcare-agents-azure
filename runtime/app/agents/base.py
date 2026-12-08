@@ -87,6 +87,10 @@ class HealthAgent:
     async def mock_answer(self, query: str, results: list[tuple[PlannedCall, Any]]) -> str:
         raise NotImplementedError
 
+    def access_policy(self, user) -> str:
+        """Plain-language description of what this user may see from this agent (shown in the trace)."""
+        return "Public data sources: any signed-in user with a valid token; no patient data."
+
     def structured_output(self, results: list[tuple[str, dict[str, Any], Any]]) -> dict[str, Any] | None:
         """Optional machine-readable result, sent as an A2A data part next to the text."""
         return None
@@ -109,6 +113,12 @@ class HealthAgent:
         except Exception as exc:  # tools hit external APIs; report, don't crash
             log.exception("tool %s failed", name)
             result = {"error": f"{type(exc).__name__}: {exc}"}
+        if isinstance(result, dict):
+            if result.get("withheld_not_on_panel"):
+                await emit(f"🔎 `{name}`: {result['withheld_not_on_panel']} matching patient(s) withheld "
+                           f"(not on care-team panel '{result.get('care_team_panel')}')")
+            if result.get("deidentified"):
+                await emit(f"🛡️ `{name}`: returned de-identified aggregates only (small cells suppressed)")
         if record is not None:
             record.append((name, args, result))
         return result

@@ -136,7 +136,10 @@ class HealthAgentExecutor(AgentExecutor):
             TaskState.TASK_STATE_WORKING,
             message=updater.new_agent_message([
                 new_text_part(f"Authenticated {user.ctx.name} (roles: {', '.join(user.ctx.roles) or 'none'})"),
-                new_data_part({"type": "auth_context", **claims}),
+                new_data_part({"type": "auth_context", **claims,
+                               "policy": self.agent.access_policy(user.ctx),
+                               "validated": "signature (Entra JWKS), issuer, audience, expiry, scope agents.access"
+                               if user.ctx.token else "nothing: no token (local development, REQUIRE_AUTH=false)"}),
             ]),
         )
         audit("a2a_task", agent=self.agent.slug, task=task.id)

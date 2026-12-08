@@ -269,7 +269,13 @@ async def test_clinician_sees_only_care_team_panel(orchestrator, entra):
     tok = entra(roles=["Clinician"])
     res, events = await _as_user(orchestrator, tok, "ehr", "Summarize patient Ashton Crist")
     assert res.state == "completed" and res.data["type"] == "patient_context"
-    assert any("Authenticated Test User" in (e.get("text") or "") for e in events)  # agent saw the token
+    auth = next(e for e in events if e["type"] == "agent_auth")  # the agent validated the forwarded token
+    assert auth["name"] == "Test User" and auth["roles"] == ["Clinician"] and "panel" in auth["policy"]
+    assert "token" not in auth
+    req = next(e for e in events if e["type"] == "a2a_request")
+    assert req["as_user"] == {"name": "Test User", "roles": ["Clinician"]} and req["url"].endswith("/agents/ehr/")
+    done = next(e for e in events if e["type"] == "agent_result")
+    assert done["task_id"] and done["duration_ms"] >= 0
 
     con = sqlite3.connect(get_settings().synthea_db_path)
     off_panel = con.execute("SELECT id FROM patients WHERE id NOT IN (SELECT patient_id FROM care_team) "
@@ -277,8 +283,9 @@ async def test_clinician_sees_only_care_team_panel(orchestrator, entra):
     res, _ = await _as_user(orchestrator, tok, "ehr", f"Summarize patient {off_panel}")
     assert res.data is None and "care-team panel" in res.text
 
-    res, _ = await _as_user(orchestrator, tok, "ehr", "Find patients with diabetes")
+    res, events = await _as_user(orchestrator, tok, "ehr", "Find patients with diabetes")
     assert "not on your panel were withheld" in res.text
+    assert any("withheld" in (e.get("text") or "") for e in events if e["type"] == "a2a_event")
 
 
 @needs_db

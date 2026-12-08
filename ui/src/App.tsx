@@ -123,7 +123,7 @@ export default function App() {
         <div className="grid min-h-0 flex-1 grid-cols-[300px_minmax(0,1fr)_380px] grid-rows-[minmax(0,1fr)] overflow-hidden">
           <AgentPanel agents={agents} target={target} onTarget={setTarget} onExample={setDraft} error={agentError} />
           <Chat messages={messages} busy={busy} draft={draft} onDraft={setDraft} onSend={send} onStop={() => abortRef.current?.abort()} />
-          <TracePanel entries={trace} onClear={() => setTrace([])} />
+          <TracePanel entries={trace} me={me} onClear={() => setTrace([])} />
         </div>
       )}
     </div>
