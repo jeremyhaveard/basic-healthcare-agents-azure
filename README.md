@@ -46,6 +46,9 @@ Roles are Entra **app roles** assigned in Terraform (`demo_users` = object id =>
 All agents share one audience (one app registration), so the token is forwarded as-is; with separate
 app registrations per agent you'd use the On-Behalf-Of flow to get a token per agent instead.
 
+Full details (token flow, claims, validation, audit, infrastructure controls, limitations):
+**[docs/SECURITY.md](docs/SECURITY.md)**.
+
 ## Run locally (no Azure needed)
 
 Prereqs: Python + [uv](https://docs.astral.sh/uv/), Node 20+.
@@ -107,5 +110,5 @@ warm (no cold starts). Set it back to `false` afterwards.
 runtime/   FastAPI + a2a-sdk agent runtime (app/agents/*, app/orchestrator.py), Synthea loader, tests
 ui/        React 19 + Vite + Tailwind; nginx config that proxies /api with SSE
 infra/     Terraform (azurerm, azuread, azapi) + bootstrap/deploy scripts
-docs/      PLAN.md
+docs/      PLAN.md, SECURITY.md
 ```
