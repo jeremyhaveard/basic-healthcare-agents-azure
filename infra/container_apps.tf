@@ -184,7 +184,10 @@ resource "azapi_resource" "ui_auth" {
     properties = {
       platform = { enabled = true }
       globalValidation = {
-        unauthenticatedClientAction = "RedirectToLoginPage"
+        # The static UI loads anonymously so it can show its own "Log in" page; Entra ID is the only
+        # provider. Every /api route still requires sign-in: the runtime (REQUIRE_AUTH=true) rejects
+        # requests that don't carry the identity headers Easy Auth injects after login.
+        unauthenticatedClientAction = "AllowAnonymous"
         redirectToProvider          = "azureactivedirectory"
       }
       identityProviders = {

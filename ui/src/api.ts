@@ -74,6 +74,10 @@ export type ChatEvent =
   | { type: 'error'; message: string; agent?: string }
   | { type: 'done' }
 
+// Entra ID (Azure AD) is the only identity provider; Container Apps built-in auth serves these routes.
+export const LOGIN_URL = '/.auth/login/aad?post_login_redirect_uri=/'
+export const LOGOUT_URL = '/.auth/logout?post_logout_redirect_uri=/'
+
 async function getJson<T>(url: string): Promise<T> {
   const res = await fetch(url, { credentials: 'include' })
   if (!res.ok) throw new Error(`${url}: ${res.status} ${await res.text()}`)
@@ -81,7 +85,13 @@ async function getJson<T>(url: string): Promise<T> {
 }
 
 export const api = {
-  me: () => getJson<Me>('/api/me'),
+  /** Signed-in user, or null when not signed in (401). */
+  async me(): Promise<Me | null> {
+    const res = await fetch('/api/me', { credentials: 'include' })
+    if (res.status === 401) return null
+    if (!res.ok) throw new Error(`/api/me: ${res.status}`)
+    return res.json() as Promise<Me>
+  },
   health: () => getJson<Health>('/api/health'),
   agents: () => getJson<AgentInfo[]>('/api/agents'),
 

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { AGENT_STYLES, api, type AgentInfo, type ChatEvent, type Health, type Me } from './api'
+import { AGENT_STYLES, api, LOGIN_URL, LOGOUT_URL, type AgentInfo, type ChatEvent, type Health, type Me } from './api'
 import { AgentPanel } from './components/AgentPanel'
 import { Chat, type ChatMessage } from './components/Chat'
 import { TracePanel, type TraceEntry } from './components/TracePanel'
@@ -7,7 +7,8 @@ import { TracePanel, type TraceEntry } from './components/TracePanel'
 let nextId = 1
 
 export default function App() {
-  const [me, setMe] = useState<Me | null>(null)
+  // undefined = still checking, null = signed out
+  const [me, setMe] = useState<Me | null | undefined>(undefined)
   const [health, setHealth] = useState<Health | null>(null)
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [agentError, setAgentError] = useState<string>()
@@ -19,9 +20,13 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
-    api.me().then(setMe).catch(() => setMe(null))
     api.health().then(setHealth).catch(() => setHealth(null))
-    api.agents().then(setAgents).catch((e) => setAgentError(`Could not load agents: ${e.message}`))
+    api.me()
+      .then((user) => {
+        setMe(user)
+        if (user) api.agents().then(setAgents).catch((e) => setAgentError(`Could not load agents: ${e.message}`))
+      })
+      .catch(() => setMe(null))
   }, [])
 
   function patchAssistant(id: number, fn: (m: ChatMessage) => ChatMessage) {
@@ -86,17 +91,47 @@ export default function App() {
         )}
         <div className="ml-auto flex items-center gap-3 text-sm">
           {me && <span className="text-slate-600">👤 {me.name}</span>}
-          {me?.authenticated && <a href="/.auth/logout?post_logout_redirect_uri=/" className="text-xs text-slate-500 underline" title="Sign out and pick another account">Switch user</a>}
+          {me?.authenticated && (
+            <a href={LOGOUT_URL} className="rounded-md border border-slate-300 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50">
+              Log off
+            </a>
+          )}
+          {me === null && (
+            <a href={LOGIN_URL} className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700">
+              Log in
+            </a>
+          )}
         </div>
       </header>
       <div role="note" className="bg-amber-50 px-5 py-1.5 text-center text-xs text-amber-900">
         Demo only — all patient records are <strong>synthetic</strong> (Synthea). Nothing here is medical advice.
       </div>
-      <div className="grid min-h-0 flex-1 grid-cols-[300px_minmax(0,1fr)_380px] grid-rows-[minmax(0,1fr)] overflow-hidden">
-        <AgentPanel agents={agents} target={target} onTarget={setTarget} onExample={setDraft} error={agentError} />
-        <Chat messages={messages} busy={busy} draft={draft} onDraft={setDraft} onSend={send} onStop={() => abortRef.current?.abort()} />
-        <TracePanel entries={trace} onClear={() => setTrace([])} />
-      </div>
+      {me === undefined && <div className="flex flex-1 items-center justify-center text-sm text-slate-400">Loading…</div>}
+      {me === null && <SignedOut />}
+      {me && (
+        <div className="grid min-h-0 flex-1 grid-cols-[300px_minmax(0,1fr)_380px] grid-rows-[minmax(0,1fr)] overflow-hidden">
+          <AgentPanel agents={agents} target={target} onTarget={setTarget} onExample={setDraft} error={agentError} />
+          <Chat messages={messages} busy={busy} draft={draft} onDraft={setDraft} onSend={send} onStop={() => abortRef.current?.abort()} />
+          <TracePanel entries={trace} onClear={() => setTrace([])} />
+        </div>
+      )}
     </div>
+  )
+}
+
+function SignedOut() {
+  return (
+    <main className="flex flex-1 items-center justify-center bg-slate-50 p-6">
+      <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-8 text-center shadow-sm">
+        <h2 className="text-lg font-semibold">Sign in to continue</h2>
+        <p className="mt-2 text-sm text-slate-600">
+          This demo uses your organization&apos;s Microsoft Entra ID account. Only users assigned to the app can sign in.
+        </p>
+        <a href={LOGIN_URL}
+          className="mt-6 inline-flex items-center justify-center gap-2 rounded-md bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">
+          Sign in with Microsoft
+        </a>
+      </div>
+    </main>
   )
 }
