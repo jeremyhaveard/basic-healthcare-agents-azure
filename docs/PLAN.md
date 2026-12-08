@@ -1,23 +1,23 @@
-﻿# Healthcare A2A Agent Demo on Azure â€” Build Plan
+# Healthcare A2A Agent Demo on Azure — Build Plan
 
 **Goals:** a real demo (Entra sign-in), standard Azure architecture, as cheap as possible, deployed with Terraform.
 
 ## 1. Architecture
 
 ```
- User â”€â”€â–º Entra ID sign-in (MSAL in the SPA; bearer token validated by runtime and every A2A agent)
-            â”‚
- â”Œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â–¼â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”  /api (proxy)  â”Œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”
- â”‚ ca-ui  (external)       â”œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â–ºâ”‚ ca-runtime  (INTERNAL ingress only)       â”‚
- â”‚ React+Vite â†’ nginx      â”‚   SSE stream   â”‚ FastAPI + a2a-sdk                         â”‚
- â”‚ chat Â· agents Â· trace   â”‚                â”‚  Orchestrator (A2A client + LLM router)   â”‚
- â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜                â”‚   â”œâ”€A2Aâ”€â–º /agents/trials     Clinical Trialâ”‚
-                                            â”‚   â”œâ”€A2Aâ”€â–º /agents/pophealth  Census + CDC  â”‚
-                                            â”‚   â””â”€A2Aâ”€â–º /agents/ehr        EHR + Claims  â”‚
-                                            â”‚  Synthea SQLite baked into the image      â”‚
-                                            â””â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜
-                                   managed identityâ”‚                      â”‚ HTTPS
-                          Azure OpenAI Â· Key Vault â”‚       ClinicalTrials.gov Â· Census API Â· data.cdc.gov
+ User ──► Entra ID sign-in (MSAL in the SPA; bearer token validated by runtime and every A2A agent)
+            │
+ ┌──────────▼──────────────┐  /api (proxy)  ┌───────────────────────────────────────────┐
+ │ ca-ui  (external)       ├───────────────►│ ca-runtime  (INTERNAL ingress only)       │
+ │ React+Vite → nginx      │   SSE stream   │ FastAPI + a2a-sdk                         │
+ │ chat · agents · trace   │                │  Orchestrator (A2A client + LLM router)   │
+ └─────────────────────────┘                │   ├─A2A─► /agents/trials     Clinical Trial│
+                                            │   ├─A2A─► /agents/pophealth  Census + CDC  │
+                                            │   └─A2A─► /agents/ehr        EHR + Claims  │
+                                            │  Synthea SQLite baked into the image      │
+                                            └──────┬──────────────────────┬─────────────┘
+                                   managed identity│                      │ HTTPS
+                          Azure OpenAI · Key Vault │       ClinicalTrials.gov · Census API · data.cdc.gov
                           Log Analytics / App Insights
 ```
 
@@ -61,12 +61,12 @@ The UI trace panel shows every A2A call.
 | Azure Container Registry | Basic | about $5/mo |
 | Azure OpenAI | `gpt-5-nano` (cheapest current GA tool-calling model), reasoning effort `low`, GlobalStandard pay-per-token; model is a variable | well under $0.01 per question |
 | Key Vault | Standard (Census API key) | about $0 |
-| Log Analytics + App Insights | pay-as-you-go, 30-day retention, daily cap 0.5 GB | about $0â€“2 |
+| Log Analytics + App Insights | pay-as-you-go, 30-day retention, daily cap 0.5 GB | about $0–2 |
 | User-assigned managed identity | AcrPull, Key Vault Secrets User, Cognitive Services OpenAI User | $0 |
 | Entra app registration | `azuread` provider; "assignment required" so only invited users can sign in | $0 |
 | Terraform state | Storage account (LRS) + blob container | cents |
 
-**Total: about $5â€“10/month idle.** Scale-to-zero means a cold start of about 10â€“20 s. Before a live
+**Total: about $5–10/month idle.** Scale-to-zero means a cold start of about 10–20 s. Before a live
 demo, set `min_replicas = 1` with `terraform apply -var demo_mode=true`.
 
 ## 4. Repo layout
@@ -83,7 +83,7 @@ runtime/
 infra/              Terraform: providers, backend, rg, acr, law/appi, kv, openai, identity,
                     entra app reg, cae, container apps, outputs, variables, terraform.tfvars.example
 docker-compose.yml  local dev (no sign-in locally; developer identity with DEV_USER_ROLES)
-.github/workflows/  build â†’ push ACR â†’ terraform apply (OIDC federated credential, no secrets)
+.github/workflows/  build → push ACR → terraform apply (OIDC federated credential, no secrets)
 ```
 
 ## 5. Phases
@@ -92,7 +92,7 @@ docker-compose.yml  local dev (no sign-in locally; developer identity with DEV_U
 |---|---|---|---|
 | 0 | Scaffolding | monorepo, compose, health checks, `.env.example` | 0.5 d |
 | 1 | Runtime core + Trials agent | base executor, LLM tool loop, A2A server, ClinicalTrials.gov tools, test client | 1.5 d |
-| 2 | EHR & Claims + Census & CDC agents | Synthea loader â†’ SQLite, query tools; ACS + PLACES tools | 2 d |
+| 2 | EHR & Claims + Census & CDC agents | Synthea loader → SQLite, query tools; ACS + PLACES tools | 2 d |
 | 3 | Orchestrator | Agent Card discovery, routing, parallel calls, SSE event stream of A2A task states | 1.5 d |
 | 4 | React UI | streaming chat, agent picker (Auto/direct), Agent Card directory, A2A trace panel, PDF upload, disclaimer banner | 2 d |
 | 5 | Terraform + Azure | all resources above, Entra auth, managed identity, first deploy | 1.5 d |
@@ -100,7 +100,7 @@ docker-compose.yml  local dev (no sign-in locally; developer identity with DEV_U
 
 ## 6. Guardrails
 - Synthetic data only. The EHR agent never calls the internet, and its database is read-only.
-- A banner on every page: "Synthetic data â€” not medical advice."
+- A banner on every page: "Synthetic data — not medical advice."
 - No API keys in code. Azure OpenAI uses managed identity. The Census key lives in Key Vault and is
   referenced as a Container App secret.
 - App Insights logs the signed-in user's name and the agents called, never prompt bodies.
