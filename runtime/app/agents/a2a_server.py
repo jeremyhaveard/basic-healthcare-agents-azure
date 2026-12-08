@@ -22,6 +22,8 @@ from app.config import get_settings
 
 log = logging.getLogger(__name__)
 
+LLM_TRACE_TYPE = "llm_trace"  # data-part marker for LLM call traces inside status updates
+
 
 def message_data(message) -> dict | None:
     """Merge all A2A data parts of a message into one dict (structured context from the caller)."""
@@ -52,10 +54,21 @@ class HealthAgentExecutor(AgentExecutor):
                 message=updater.new_agent_message([new_text_part(text)]),
             )
 
+        async def trace(event: dict) -> None:
+            # LLM request/response travels back to the caller as a "working" status update
+            # carrying a data part, so the orchestrator (and the UI) can show it.
+            await updater.update_status(
+                TaskState.TASK_STATE_WORKING,
+                message=updater.new_agent_message([
+                    new_text_part(f"LLM call ({event.get('step', '')})"),
+                    new_data_part({"type": LLM_TRACE_TYPE, **json.loads(json.dumps(event, default=str))}),
+                ]),
+            )
+
         query = context.get_user_input()
         data = message_data(context.message)
         try:
-            result = await self.agent.run(query, emit, data)
+            result = await self.agent.run(query, emit, data, trace)
         except Exception as exc:
             log.exception("%s failed", self.agent.slug)
             await updater.failed(updater.new_agent_message([new_text_part(f"Agent error: {exc}")]))

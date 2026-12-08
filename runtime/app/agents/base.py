@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.llm import get_llm
+from app.llm import Trace, get_llm
 
 log = logging.getLogger(__name__)
 
@@ -108,14 +108,16 @@ class HealthAgent:
             record.append((name, args, result))
         return result
 
-    async def run(self, query: str, emit: Emit, data: dict[str, Any] | None = None) -> AgentResult:
-        """Runs the agent. ``data`` is optional structured context (A2A data parts)."""
+    async def run(self, query: str, emit: Emit, data: dict[str, Any] | None = None,
+                  trace: Trace | None = None) -> AgentResult:
+        """Runs the agent. ``data`` is optional structured context (A2A data parts);
+        ``trace`` receives every LLM request/response."""
         llm = get_llm()
         record: list[tuple[str, dict[str, Any], Any]] = []
         if llm is None:
             text = await self._run_mock(query, emit, record, data)
         else:
-            text = await self._run_llm(llm, query, emit, record, data)
+            text = await self._run_llm(llm, query, emit, record, data, trace)
         return AgentResult(text=text, data=self.structured_output(record))
 
     async def _run_mock(self, query: str, emit: Emit, record: list, data=None) -> str:
@@ -125,7 +127,7 @@ class HealthAgent:
             results.append((call, await self.call_tool(call.tool, call.args, emit, record)))
         return await self.mock_answer(query, results)
 
-    async def _run_llm(self, llm, query: str, emit: Emit, record: list, data=None) -> str:
+    async def _run_llm(self, llm, query: str, emit: Emit, record: list, data=None, trace=None) -> str:
         if data:
             query = (f"{query}\n\nStructured context from other agents (JSON):\n"
                      f"{json.dumps(data, default=str)}")
@@ -134,8 +136,8 @@ class HealthAgent:
             {"role": "user", "content": query},
         ]
         schemas = [t.schema() for t in self.tools.values()]
-        for _ in range(MAX_TOOL_ROUNDS):
-            reply = await llm.chat(messages, schemas)
+        for i in range(MAX_TOOL_ROUNDS):
+            reply = await llm.chat(messages, schemas, trace=trace, step=f"round {i + 1}")
             if not reply.tool_calls:
                 return reply.content or ""
             messages.append(reply.raw_message)
@@ -149,7 +151,7 @@ class HealthAgent:
                     }
                 )
         messages.append({"role": "user", "content": "Summarize what you found so far."})
-        reply = await llm.chat(messages)
+        reply = await llm.chat(messages, trace=trace, step="summarize")
         return reply.content or ""
 
 

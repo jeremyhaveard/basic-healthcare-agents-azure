@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { AGENT_STYLES, type ChatEvent } from '../api'
+import { AGENT_STYLES, type ChatEvent, type LlmCallEvent } from '../api'
+import { LlmCallDetail } from './LlmCallDetail'
 
 export interface TraceEntry {
   id: number
@@ -21,6 +22,8 @@ function describe(e: ChatEvent): { agent: string; title: string; detail?: string
       }
     case 'agent_result':
       return { agent: e.agent, title: `✓ result (${e.state})`, detail: e.data ? 'includes structured data part' : undefined }
+    case 'llm_call':
+      return { agent: e.agent, title: `◆ LLM call · ${e.step}`, detail: llmSummary(e) }
     case 'answer':
       return { agent: 'orchestrator', title: 'Final answer synthesized' }
     case 'error':
@@ -28,6 +31,16 @@ function describe(e: ChatEvent): { agent: string; title: string; detail?: string
     default:
       return { agent: 'orchestrator', title: e.type }
   }
+}
+
+function llmSummary(e: LlmCallEvent): string {
+  const u = e.usage
+  const tokens = u ? `${u.prompt_tokens ?? '?'} in → ${u.completion_tokens ?? '?'} out` +
+    (u.completion_tokens_details?.reasoning_tokens ? ` (${u.completion_tokens_details.reasoning_tokens} reasoning)` : '') : ''
+  const calls = e.response?.message.tool_calls
+  const outcome = e.error ? 'failed' : calls?.length ? `asks for ${calls.map((c) => c.function.name).join(', ')}` : 'final text'
+  return [`${e.request.messages.length} msgs`, tokens, `${(e.duration_ms / 1000).toFixed(1)}s`, outcome]
+    .filter(Boolean).join(' · ')
 }
 
 export function TracePanel({ entries, onClear }: { entries: TraceEntry[]; onClear: () => void }) {
@@ -39,7 +52,7 @@ export function TracePanel({ entries, onClear }: { entries: TraceEntry[]; onClea
       <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
         <div>
           <h2 className="text-sm font-semibold">A2A protocol trace</h2>
-          <p className="text-xs text-slate-500">JSON-RPC messages and task events, live</p>
+          <p className="text-xs text-slate-500">JSON-RPC messages, task events and LLM calls, live</p>
         </div>
         <button onClick={onClear} className="text-xs text-slate-500 underline">Clear</button>
       </div>
@@ -48,7 +61,8 @@ export function TracePanel({ entries, onClear }: { entries: TraceEntry[]; onClea
         {entries.map((t) => {
           const d = describe(t.event)
           const style = AGENT_STYLES[d.agent] ?? AGENT_STYLES.orchestrator
-          const payload = 'payload' in t.event ? t.event.payload : t.event.type === 'agent_result' ? t.event.data : undefined
+          const isLlm = t.event.type === 'llm_call'
+          const payload = isLlm ? t.event : 'payload' in t.event ? t.event.payload : t.event.type === 'agent_result' ? t.event.data : undefined
           return (
             <li key={t.id} className="relative border-l-2 border-slate-200 pb-3 pl-4">
               <span className={`absolute -left-[5px] top-1 h-2 w-2 rounded-full ${style.dot}`} />
@@ -62,9 +76,10 @@ export function TracePanel({ entries, onClear }: { entries: TraceEntry[]; onClea
                 <>
                   <button className="mt-0.5 text-[11px] text-indigo-600 underline"
                     onClick={() => setOpen(open === t.id ? null : t.id)} aria-expanded={open === t.id}>
-                    {open === t.id ? 'hide' : 'show'} payload
+                    {open === t.id ? 'hide' : 'show'} {isLlm ? 'prompts & response' : 'payload'}
                   </button>
-                  {open === t.id && (
+                  {open === t.id && t.event.type === 'llm_call' && <LlmCallDetail e={t.event} />}
+                  {open === t.id && !isLlm && (
                     <pre className="mt-1 max-h-72 overflow-auto rounded bg-slate-900 p-2 text-[10px] text-slate-100">
                       {JSON.stringify(payload, null, 2)}
                     </pre>

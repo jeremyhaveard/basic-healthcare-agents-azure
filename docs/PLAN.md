@@ -59,7 +59,7 @@ The UI trace panel shows every A2A call.
 | Resource group, Container Apps Environment | Consumption (workload profile), no VNet | $0 |
 | `ca-ui`, `ca-runtime` | 0.25 vCPU / 0.5 Gi, **min replicas 0** (scale to zero) | about $0 within the monthly free grant |
 | Azure Container Registry | Basic | about $5/mo |
-| Azure OpenAI | mini-tier model (`gpt-5-mini`), Standard pay-per-token; deployment name is a variable | cents per demo |
+| Azure OpenAI | `gpt-5-nano` (cheapest current GA tool-calling model), reasoning effort `low`, GlobalStandard pay-per-token; model is a variable | well under $0.01 per question |
 | Key Vault | Standard (Census API key) | about $0 |
 | Log Analytics + App Insights | pay-as-you-go, 30-day retention, daily cap 0.5 GB | about $0â€“2 |
 | User-assigned managed identity | AcrPull, Key Vault Secrets User, Cognitive Services OpenAI User | $0 |

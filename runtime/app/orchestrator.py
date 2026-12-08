@@ -27,6 +27,7 @@ from a2a.helpers.proto_helpers import new_data_part, new_text_part
 from a2a.types import AgentCard, Message, Role, SendMessageRequest
 from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
 
+from app.agents.a2a_server import LLM_TRACE_TYPE
 from app.config import get_settings
 from app.llm import get_llm
 
@@ -116,6 +117,12 @@ class Orchestrator:
             elif kind == "status_update":
                 result.task_id = event.status_update.task_id
                 result.state = _state(event.status_update.status.state)
+                llm_trace = _llm_trace(event.status_update.status.message.parts)
+                if llm_trace is not None:
+                    # Shown as a dedicated LLM entry; the A2A envelope is still visible on it.
+                    await emit({"type": "llm_call", "agent": slug, "via": "a2a status-update data part",
+                                **llm_trace})
+                    continue
                 summary["state"] = result.state
                 summary["text"] = " ".join(p.text for p in event.status_update.status.message.parts if p.text)
             elif kind == "artifact_update":
@@ -198,10 +205,13 @@ class Orchestrator:
             {"role": "system", "content": ORCHESTRATOR_PROMPT},
             {"role": "user", "content": query},
         ]
+        async def trace(event: dict[str, Any]) -> None:
+            await emit({"type": "llm_call", "agent": "orchestrator", **event})
+
         patient_context = None
         planned = False
-        for _ in range(4):
-            reply = await llm.chat(messages, tools)
+        for i in range(4):
+            reply = await llm.chat(messages, tools, trace=trace, step=f"round {i + 1}")
             if not reply.tool_calls:
                 return reply.content or ""
             calls = [(tc, tc.name.removeprefix("ask_")) for tc in reply.tool_calls]
@@ -216,8 +226,18 @@ class Orchestrator:
                 if res.data and res.data.get("type") == "patient_context":
                     patient_context = res.data
                 messages.append({"role": "tool", "tool_call_id": tc.id, "content": res.text[:12000]})
-        reply = await llm.chat(messages)
+        reply = await llm.chat(messages, trace=trace, step="summarize")
         return reply.content or ""
+
+
+def _llm_trace(parts) -> dict[str, Any] | None:
+    for p in parts:
+        if p.HasField("data"):
+            value = MessageToDict(p.data)
+            if isinstance(value, dict) and value.get("type") == LLM_TRACE_TYPE:
+                value.pop("type")
+                return value
+    return None
 
 
 def _collect_parts(result: AgentCallResult, parts) -> None:

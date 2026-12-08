@@ -26,9 +26,9 @@ variable "openai_location" {
 }
 
 variable "openai_model" {
-  description = "Azure OpenAI model. A mini-tier model keeps the demo cheap."
+  description = "Azure OpenAI model. gpt-5-nano is the cheapest current GA model with tool calling."
   type        = string
-  default     = "gpt-5-mini"
+  default     = "gpt-5-nano"
 }
 
 variable "openai_model_version" {

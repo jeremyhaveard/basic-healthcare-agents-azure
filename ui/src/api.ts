@@ -35,12 +35,41 @@ export interface Health {
   ehr_db: boolean
 }
 
+/** OpenAI-style chat message as sent to / returned by the LLM endpoint. */
+export interface LlmMessage {
+  role: string
+  content?: string | null
+  tool_calls?: { id: string; function: { name: string; arguments: string } }[]
+  tool_call_id?: string
+  [key: string]: unknown
+}
+
+/** One full LLM round trip (orchestrator or agent), including every prompt sent. */
+export interface LlmCallEvent {
+  type: 'llm_call'
+  agent: string
+  step: string
+  via?: string
+  duration_ms: number
+  request: { deployment: string; api_version: string; reasoning_effort?: string | null; endpoint: string; messages: LlmMessage[]; tools: unknown[] }
+  response?: { id: string; model: string; finish_reason: string; message: LlmMessage }
+  usage?: {
+    prompt_tokens?: number
+    completion_tokens?: number
+    total_tokens?: number
+    completion_tokens_details?: { reasoning_tokens?: number }
+    [key: string]: unknown
+  } | null
+  error?: string
+}
+
 /** Events streamed from /api/chat (server-sent events). */
 export type ChatEvent =
   | { type: 'plan'; agents: string[]; reason: string }
   | { type: 'a2a_request'; agent: string; agent_name: string; method: string; payload: unknown }
   | { type: 'a2a_event'; agent: string; kind: string; state?: string; text?: string; payload: unknown }
   | { type: 'agent_result'; agent: string; agent_name: string; state: string; text: string; data?: unknown }
+  | LlmCallEvent
   | { type: 'answer'; text: string }
   | { type: 'error'; message: string; agent?: string }
   | { type: 'done' }

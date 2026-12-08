@@ -18,7 +18,9 @@ class Settings(BaseSettings):
     # LLM: "azure_openai" or "mock". "auto" picks azure_openai when an endpoint is set.
     llm_provider: str = "auto"
     azure_openai_endpoint: str = ""
-    azure_openai_deployment: str = "gpt-5-mini"
+    azure_openai_deployment: str = "gpt-5-nano"
+    # gpt-5 family: "minimal" | "low" | "medium" | "high". Lower = fewer (billed) reasoning tokens. Empty = model default.
+    azure_openai_reasoning_effort: str = "low"
     azure_openai_api_version: str = "2025-04-01-preview"
     # Leave empty to use managed identity / DefaultAzureCredential (recommended in Azure).
     azure_openai_api_key: str = ""

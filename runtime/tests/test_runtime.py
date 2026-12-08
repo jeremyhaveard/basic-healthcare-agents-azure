@@ -116,3 +116,61 @@ async def test_full_scenario_network(orchestrator):
 
 async def _noop(_event):
     return None
+
+
+class _FakeCompletions:
+    """Stands in for Azure OpenAI: the orchestrator asks the EHR agent, which answers directly."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def create(self, model, messages, tools=None, **kwargs):
+        from openai.types.chat import ChatCompletion
+
+        self.calls += 1
+        names = {t["function"]["name"] for t in tools or []}
+        if "ask_ehr" in names and not any(m.get("role") == "tool" for m in messages):
+            message = {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "call_1", "type": "function",
+                "function": {"name": "ask_ehr", "arguments": '{"question": "Summarize patient X"}'}}]}
+            finish = "tool_calls"
+        else:
+            message = {"role": "assistant", "content": f"answer {self.calls}"}
+            finish = "stop"
+        return ChatCompletion.model_validate({
+            "id": f"cmpl-{self.calls}", "object": "chat.completion", "created": 0, "model": model,
+            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}})
+
+
+async def test_llm_calls_are_traced_through_a2a(orchestrator, monkeypatch):
+    from types import SimpleNamespace
+
+    from app import llm as llm_mod
+    from app.agents import base
+
+    client = llm_mod.LLMClient.__new__(llm_mod.LLMClient)
+    client._client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    client._deployment, client._api_version, client._endpoint = "test-model", "v1", "https://oai.test/"
+    client._reasoning_effort = "low"
+    monkeypatch.setattr(base, "get_llm", lambda: client)
+    monkeypatch.setattr("app.orchestrator.get_llm", lambda: client)
+
+    events = []
+
+    async def emit(e):
+        events.append(e)
+
+    answer = await orchestrator.run("Tell me about patient X", emit)
+    assert answer == "answer 3"
+    llm = [e for e in events if e["type"] == "llm_call"]
+    assert [(e["agent"], e["step"]) for e in llm] == [
+        ("orchestrator", "round 1"), ("ehr", "round 1"), ("orchestrator", "round 2")]
+    first, agent_call, last = llm
+    assert first["request"]["messages"][0]["role"] == "system"
+    assert first["response"]["message"]["tool_calls"][0]["function"]["name"] == "ask_ehr"
+    assert agent_call["via"].startswith("a2a")  # came back over A2A, not in-process
+    assert agent_call["request"]["messages"][1]["content"] == "Summarize patient X"
+    assert {t["function"]["name"] for t in agent_call["request"]["tools"]} >= {"find_patients"}
+    assert last["request"]["messages"][-1] == {"role": "tool", "tool_call_id": "call_1", "content": "answer 2"}
+    assert last["usage"]["total_tokens"] == 120
