@@ -17,11 +17,12 @@ names are given so you can check.
 6. [Passing identity to the A2A agents](#passing-identity-to-the-a2a-agents)
 7. [Authorization: roles and care-team relationships](#authorization-roles-and-care-team-relationships)
 8. [Agent lockdown: least privilege and prompt injection](#agent-lockdown-least-privilege-and-prompt-injection)
-9. [Audit logging](#audit-logging)
-10. [Infrastructure security](#infrastructure-security)
-11. [Managing users and roles](#managing-users-and-roles)
-12. [Verifying it yourself](#verifying-it-yourself)
-13. [Limitations](#limitations)
+9. [Durable state: LangGraph checkpoints](#durable-state-langgraph-checkpoints)
+10. [Audit logging](#audit-logging)
+11. [Infrastructure security](#infrastructure-security)
+12. [Managing users and roles](#managing-users-and-roles)
+13. [Verifying it yourself](#verifying-it-yourself)
+14. [Limitations](#limitations)
 
 ## Principles
 
@@ -239,6 +240,54 @@ the **validated token** (roles, oid) plus the **`care_team` table**, never from 
 - **Visible in the UI:** the A2A panel shows, per agent call, who it ran as, the agent's token check,
   the access policy for that role, and every access decision (🔒 denied, 🔎 withheld, 🛡️ de-identified).
 
+## Durable state: LangGraph checkpoints
+
+The orchestrator and each agent run as **LangGraph** graphs (`app/orchestrator.py`, `app/agents/graph.py`).
+After every step (an LLM round, a batch of tool calls, a batch of A2A agent calls) the graph's state is
+checkpointed, so:
+
+- **Conversations survive restarts and scale-to-zero.** Reloading the page brings the conversation back,
+  and a follow-up ("which trials could fit?") reuses the patient context from an earlier turn.
+- **Interrupted runs resume.** If a container stops mid-run, asking the same question again continues
+  from the last checkpoint; agent calls and tool calls that already finished are not repeated. The UI
+  offers a **Resume** button and the trace shows ⏯️ / 💾 entries.
+- **A2A tasks are durable.** Each agent's A2A task store is the same backend, partitioned by the caller's
+  Entra object id.
+
+Where it's stored, and who can read it:
+
+| Data | Store | Who can access |
+|---|---|---|
+| Orchestrator checkpoints (questions, answers, last patient context) | Cosmos DB container `state-orchestrator` | Orchestrator identity only |
+| EHR agent checkpoints (tool results with patient data) | `state-ehr` | EHR agent identity only |
+| Trials / pop-health agent checkpoints and tasks | `state-trials`, `state-pophealth` | That agent's identity only |
+| Uploaded protocol PDFs | Blob container `protocols`, path per uploader | Orchestrator identity only |
+
+Design choices:
+
+1. **Cosmos DB for NoSQL, serverless.** Pay per request, about $0 when idle, no minimum throughput (a
+   Postgres Flexible Server, which has an official LangGraph saver, costs ~$15/month even when idle).
+   Account keys are disabled (`local_authentication_disabled`); each service gets the built-in *Data
+   Contributor* role scoped to **its own container**, so a compromised trials agent can't read the EHR
+   agent's checkpoints. Services have no control-plane rights: Terraform owns the database and containers.
+2. **Our own checkpointer** (`app/durable/checkpointer.py`, ~150 lines). There's no first-party Cosmos DB
+   saver for LangGraph, and the community ones are single-maintainer packages; for a system handling
+   patient data we chose code we can review. It stores checkpoints and pending writes as documents
+   partitioned by thread, so every read is a single-partition query. Locally the same code runs on an
+   in-memory store.
+3. **Thread ids are bound to the user on the server.** The UI sends a random conversation id; the server
+   derives the thread key from the caller's Entra object id (from the validated token) and that id, so a
+   user can't load, resume or delete someone else's conversation by guessing ids.
+4. **No credentials in state.** Tokens and identity are not checkpointed. A resumed run uses the token of
+   the request that resumes it (`current_user` is request-scoped), and every OBO exchange and policy check
+   runs again.
+5. **Retention.** Items expire after `state_ttl_days` (default 7) via the container TTL; uploaded PDFs via
+   a storage lifecycle rule. `DELETE /api/conversations/<id>` removes a conversation's orchestrator
+   checkpoints immediately (agents' copies expire by TTL).
+6. **Concurrency.** One run at a time per conversation (a lock per thread in each process). With several
+   replicas of one service, two simultaneous requests on the same conversation could still interleave;
+   the demo runs one replica.
+
 ## Audit logging
 
 `audit()` in `app/auth.py` writes one line per decision to the `audit` logger (App Insights / Log Analytics in Azure):
@@ -270,6 +319,8 @@ session; it is not written to logs.
 | Azure OpenAI | `local_auth_enabled = false` (API keys disabled); *Cognitive Services OpenAI User* for the orchestrator and agents only (not the MCP server or UI) | `infra/main.tf` |
 | Content Safety | Prompt Shields, F0 tier, keys disabled; *Cognitive Services User* for the orchestrator, trials and pop-health identities | `infra/security.tf` |
 | Patient data | Blob Storage, shared keys disabled, private container, TLS 1.2; *Storage Blob Data Reader* for the EHR MCP identity only | `infra/security.tf` |
+| Conversation state | Cosmos DB serverless, keys disabled; one container per service, *Data Contributor* scoped to that container for that service's identity only; 7-day TTL | `infra/state.tf` |
+| Protocol uploads | Blob container `protocols` (per-uploader paths), *Storage Blob Data Contributor* for the orchestrator only; deleted after 7 days | `infra/state.tf` |
 | Secrets | Key Vault with RBAC; *Key Vault Secrets User* scoped to the single Census secret, for the pop-health identity only; no secrets in code, images or Terraform variables committed to git | `infra/main.tf` |
 | Images | ACR with admin user disabled; pulled with managed identity (*AcrPull*) | `infra/main.tf` |
 | Containers | Non-root users (runtime uid 10001, `nginx-unprivileged`) | `runtime/Dockerfile`, `ui/Dockerfile` |
@@ -300,7 +351,9 @@ researcher de-identification, and deny-by-default without a role. `tests/test_se
 lockdown: markdown-image and link exfiltration, early-closing spotlight tags, injected text in A2A data
 parts, egress to other hosts / plain http / the metadata endpoint, Prompt Shields fail-closed, blocked
 jailbreak prompts and poisoned PDF uploads, the MCP server requiring its own token, and its read-only
-tool list.
+tool list. `tests/test_durability.py` covers the checkpointer, conversation memory across turns and
+restarts, resuming an interrupted run without repeating agent calls, per-user thread isolation, the A2A
+task store's owner partitioning and protocol ownership.
 
 Against the deployment (no sign-in needed):
 
@@ -335,5 +388,7 @@ This is a demo. Before handling real PHI you would also need, at least:
   controls, which don't depend on the model behaving.
 - **Session hardening:** a Content-Security-Policy header, Conditional Access policies, shorter token
   lifetimes for privileged roles.
-- **State:** task state and uploaded protocols are in memory (single replica); production would use a
-  durable, access-controlled store.
+- **State:** conversation state is durable (Cosmos DB) but not encrypted with customer-managed keys, and
+  per-conversation locking is per process; multi-replica deployments would need an optimistic-concurrency
+  check (Cosmos ETags) on checkpoint writes. Cosmos DB and Blob Storage use public endpoints with Entra
+  auth; production would add private endpoints.

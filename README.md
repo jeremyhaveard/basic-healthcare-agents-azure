@@ -22,6 +22,11 @@ The orchestrator discovers them by fetching their cards and calls them with stre
 patient context (age, sex, conditions, county FIPS) to the other agents as an **A2A data part**, in parallel.
 The UI's right-hand panel shows every A2A request and task event live.
 
+The orchestrator and agents are **LangGraph** graphs with every step checkpointed to Azure Cosmos DB
+(serverless), so conversations survive reloads, restarts and scale-to-zero, follow-up questions keep their
+context, and an interrupted run resumes where it stopped. See
+[Durable state](docs/SECURITY.md#durable-state-langgraph-checkpoints).
+
 > All patient data is synthetic. Nothing in this demo is medical advice.
 
 ## Identity and access (who can see what)
@@ -103,7 +108,9 @@ cd .. && infra/scripts/deploy.sh               # builds images with ACR Tasks, t
 
 What gets created: resource group, Log Analytics + App Insights, one user-assigned managed identity per
 service, ACR, Key Vault (RBAC), Azure OpenAI (keyless), Azure AI Content Safety (F0, Prompt Shields),
-a storage account holding the EHR database (keys disabled; readable only by the MCP server), a Container
+a storage account holding the EHR database (keys disabled; readable only by the MCP server) and uploaded
+protocols (orchestrator only), Cosmos DB serverless for LangGraph checkpoints and A2A tasks (one container
+per service, keys disabled), a Container
 Apps environment with `ca-<prefix>-ui` (external; static files only, every API call needs a token) and five
 **internal** apps from one image: `ca-<prefix>-runtime` (orchestrator + API), `ca-<prefix>-agent-ehr`,
 `-agent-trials`, `-agent-pophealth` and `ca-<prefix>-mcp-ehr`; plus Entra app registrations (the SPA/API
@@ -118,7 +125,7 @@ warm (no cold starts). Set it back to `false` afterwards.
 ## Repo layout
 
 ```
-runtime/   FastAPI + a2a-sdk agent runtime (app/agents/*, app/orchestrator.py), Synthea loader, tests
+runtime/   FastAPI + a2a-sdk + LangGraph runtime (app/agents/*, app/orchestrator.py, app/durable/), Synthea loader, tests
 ui/        React 19 + Vite + Tailwind; nginx config that proxies /api with SSE
 infra/     Terraform (azurerm, azuread, azapi) + bootstrap/deploy scripts
 docs/      PLAN.md, SECURITY.md

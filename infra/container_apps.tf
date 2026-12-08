@@ -125,8 +125,9 @@ resource "azurerm_container_app" "runtime" {
       memory = "1Gi"
 
       dynamic "env" {
-        for_each = merge(local.common_env, local.orchestrator_env, {
-          AZURE_CLIENT_ID = azurerm_user_assigned_identity.svc["orchestrator"].client_id
+        for_each = merge(local.common_env, local.orchestrator_env, local.state_env["orchestrator"], {
+          AZURE_CLIENT_ID             = azurerm_user_assigned_identity.svc["orchestrator"].client_id
+          PROTOCOL_BLOB_CONTAINER_URL = "${azurerm_storage_account.data.primary_blob_endpoint}${azurerm_storage_container.protocols.name}"
         })
         content {
           name  = env.key
@@ -195,7 +196,7 @@ resource "azurerm_container_app" "svc" {
       memory = "0.5Gi"
 
       dynamic "env" {
-        for_each = merge(local.common_env, each.value, {
+        for_each = merge(local.common_env, each.value, lookup(local.state_env, each.key, {}), {
           AZURE_CLIENT_ID = azurerm_user_assigned_identity.svc[each.key].client_id
         })
         content {

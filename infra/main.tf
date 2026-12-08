@@ -173,5 +173,7 @@ resource "time_sleep" "rbac" {
     azurerm_role_assignment.openai,
     azurerm_role_assignment.content_safety,
     azurerm_role_assignment.ehr_data_reader,
+    azurerm_cosmosdb_sql_role_assignment.state,
+    azurerm_role_assignment.protocols_orchestrator,
   ]
 }

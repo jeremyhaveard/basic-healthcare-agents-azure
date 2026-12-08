@@ -158,13 +158,13 @@ async def test_llm_calls_are_traced_through_a2a(orchestrator, monkeypatch):
     from types import SimpleNamespace
 
     from app import llm as llm_mod
-    from app.agents import base
+    from app.agents import graph
 
     client = llm_mod.LLMClient.__new__(llm_mod.LLMClient)
     client._client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
     client._deployment, client._api_version, client._endpoint = "test-model", "v1", "https://oai.test/"
     client._reasoning_effort = "low"
-    monkeypatch.setattr(base, "get_llm", lambda: client)
+    monkeypatch.setattr(graph, "get_llm", lambda: client)
     monkeypatch.setattr("app.orchestrator.get_llm", lambda: client)
 
     events = []

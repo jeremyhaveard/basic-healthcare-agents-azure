@@ -25,6 +25,8 @@ export interface ChatMessage {
   status?: string[] // live progress lines while running
   pending?: boolean
   error?: string
+  restored?: boolean // loaded from the saved conversation
+  resume?: { question: string; target: string; next: string[] } // a run that was interrupted
 }
 
 interface Props {
@@ -34,9 +36,10 @@ interface Props {
   onDraft: (s: string) => void
   onSend: (text: string, protocolDocId?: string) => void
   onStop: () => void
+  onResume: (r: { question: string; target: string }) => void
 }
 
-export function Chat({ messages, busy, draft, onDraft, onSend, onStop }: Props) {
+export function Chat({ messages, busy, draft, onDraft, onSend, onStop, onResume }: Props) {
   const [protocol, setProtocol] = useState<{ doc_id: string; filename: string; pages: number } | null>(null)
   const [uploading, setUploading] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
@@ -82,6 +85,11 @@ export function Chat({ messages, busy, draft, onDraft, onSend, onStop }: Props) 
             </p>
           </div>
         )}
+        {messages.some((m) => m.restored) && (
+          <p className="mx-auto mb-3 max-w-4xl text-center text-[11px] text-slate-400">
+            💾 Restored from your saved conversation (LangGraph checkpoints)
+          </p>
+        )}
         <ul className="mx-auto flex max-w-4xl flex-col gap-4">
           {messages.map((m) => (
             <li key={m.id} className={m.role === 'user' ? 'self-end max-w-[80%]' : 'w-full'}>
@@ -101,6 +109,15 @@ export function Chat({ messages, busy, draft, onDraft, onSend, onStop }: Props) 
                           <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-indigo-400" />{s}
                         </span>
                       ))}
+                    </div>
+                  )}
+                  {m.resume && (
+                    <div className="flex items-center gap-3 text-sm text-slate-700">
+                      <span>⏯️ This question was interrupted before it finished (stopped before: {m.resume.next.join(', ')}).</span>
+                      <button type="button" disabled={busy} onClick={() => onResume(m.resume!)}
+                        className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-40">
+                        Resume
+                      </button>
                     </div>
                   )}
                   {m.error && <p className="text-sm text-red-700">⚠️ {m.error}</p>}

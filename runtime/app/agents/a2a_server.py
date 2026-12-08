@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+from collections import defaultdict
 
 from fastapi import FastAPI
 from google.protobuf.json_format import MessageToDict
@@ -18,7 +20,7 @@ from a2a.auth.user import User as A2AUser
 from a2a.server.context import ServerCallContext
 from a2a.server.routes import add_a2a_routes_to_fastapi, create_agent_card_routes, create_jsonrpc_routes
 from a2a.server.routes.common import DefaultServerCallContextBuilder
-from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
+from a2a.server.tasks import TaskUpdater
 from a2a.types import (AgentCapabilities, AgentCard, AgentInterface, AgentProvider, AgentSkill,
                        OpenIdConnectSecurityScheme, SecurityRequirement,
                        SecurityScheme, StringList, TaskState)
@@ -28,6 +30,7 @@ from app.agents.base import HealthAgent
 from app import protocols
 from app.auth import AuthError, UserContext, audit, authenticate, current_user
 from app.config import get_settings
+from app.durable import get_task_store, thread_id as make_thread_id
 from app.security.sanitize import sanitize_output
 from app.security.schemas import validate_agent_data
 
@@ -115,6 +118,8 @@ def _file_parts(message) -> list:
 class HealthAgentExecutor(AgentExecutor):
     def __init__(self, agent: HealthAgent) -> None:
         self.agent = agent
+        # One run at a time per conversation thread (the orchestrator may ask the same agent twice at once).
+        self._locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         task = context.current_task
@@ -169,8 +174,12 @@ class HealthAgentExecutor(AgentExecutor):
             await emit(f"🧱 incoming data part: {problem}")
         for doc in _file_parts(context.message):
             await emit(f"📎 received protocol document '{doc.filename}' ({doc.pages} pages) as an A2A file part")
+        # The agent's LangGraph thread: this user's A2A context (conversation). The user part comes from the
+        # validated token, so a caller can't reach another user's thread by reusing a context id.
+        thread = make_thread_id(user.ctx.oid, task.context_id, self.agent.slug) if _valid_context(task.context_id)             else None
         try:
-            result = await self.agent.run(query, emit, data, trace)
+            async with self._locks[thread or task.id]:
+                result = await self.agent.run(query, emit, data, trace, thread_id=thread)
         except Exception as exc:
             log.exception("%s failed", self.agent.slug)
             await updater.failed(updater.new_agent_message([new_text_part(f"Agent error: {exc}")]))
@@ -192,6 +201,12 @@ class HealthAgentExecutor(AgentExecutor):
         task = context.current_task
         if task:
             await TaskUpdater(event_queue, task.id, task.context_id).cancel()
+
+
+def _valid_context(context_id: str) -> bool:
+    from app.durable import CONVERSATION_ID
+
+    return bool(CONVERSATION_ID.match(context_id or ""))
 
 
 def build_agent_card(agent: HealthAgent) -> AgentCard:
@@ -235,7 +250,7 @@ def build_agent_app(agent: HealthAgent) -> tuple[FastAPI, AgentCard]:
     card = build_agent_card(agent)
     handler = DefaultRequestHandler(
         agent_executor=HealthAgentExecutor(agent),
-        task_store=InMemoryTaskStore(),
+        task_store=get_task_store(),  # Cosmos DB in Azure: tasks survive restarts and scale-to-zero
         agent_card=card,
     )
     sub = FastAPI(title=agent.name, docs_url="/docs", openapi_url="/openapi.json")

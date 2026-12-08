@@ -1,4 +1,5 @@
-"""Shared agent building blocks: tools, the LLM tool-calling loop, and mock mode."""
+"""Shared agent building blocks: tools, access hooks and mock mode. The loop itself is a LangGraph graph
+(app/agents/graph.py)."""
 
 from __future__ import annotations
 
@@ -8,8 +9,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.llm import Trace, get_llm
-from app.security.sanitize import UNTRUSTED_RULE, spotlight
+from app.llm import Trace
 from app.security.shields import shield
 
 log = logging.getLogger(__name__)
@@ -81,6 +81,7 @@ class HealthAgent:
 
     def __init__(self) -> None:
         self.tools: dict[str, Tool] = {t.name: t for t in self.build_tools()}
+        self._graph = None
 
     # --- to override -------------------------------------------------------
     def build_tools(self) -> list[Tool]:
@@ -139,51 +140,26 @@ class HealthAgent:
             record.append((name, args, result))
         return result
 
+    # --- LangGraph -----------------------------------------------------------
+    @property
+    def graph(self):
+        """The agent loop as a LangGraph graph, checkpointed after every step (see app/agents/graph.py)."""
+        from app.agents.graph import build_agent_graph
+        from app.durable import get_checkpointer
+
+        saver = get_checkpointer()
+        if self._graph is None or self._graph.checkpointer is not saver:
+            self._graph = build_agent_graph(self, saver)
+        return self._graph
+
     async def run(self, query: str, emit: Emit, data: dict[str, Any] | None = None,
-                  trace: Trace | None = None) -> AgentResult:
-        """Runs the agent. ``data`` is optional structured context (A2A data parts);
-        ``trace`` receives every LLM request/response."""
-        llm = get_llm()
-        record: list[tuple[str, dict[str, Any], Any]] = []
-        if llm is None:
-            text = await self._run_mock(query, emit, record, data)
-        else:
-            text = await self._run_llm(llm, query, emit, record, data, trace)
-        return AgentResult(text=text, data=self.structured_output(record))
+                  trace: Trace | None = None, thread_id: str | None = None) -> AgentResult:
+        """Runs the agent. ``data`` is optional structured context (A2A data parts); ``trace`` receives
+        every LLM request/response; ``thread_id`` (per user + A2A context) keeps conversation memory and
+        lets an interrupted run resume. Without one, the run gets a throwaway thread."""
+        from app.agents.graph import run_agent_graph
 
-    async def _run_mock(self, query: str, emit: Emit, record: list, data=None) -> str:
-        plan = await self.mock_plan(query, data)
-        results = []
-        for call in plan:
-            results.append((call, await self.call_tool(call.tool, call.args, emit, record)))
-        return await self.mock_answer(query, results)
-
-    async def _run_llm(self, llm, query: str, emit: Emit, record: list, data=None, trace=None) -> str:
-        if data:  # already schema-validated by the A2A executor
-            query = f"{query}\n\nStructured context from another agent:\n{spotlight('a2a data part', data)}"
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": f"{self.system_prompt}\n\n{UNTRUSTED_RULE}"},
-            {"role": "user", "content": query},
-        ]
-        schemas = [t.schema() for t in self.tools.values()]
-        for i in range(MAX_TOOL_ROUNDS):
-            reply = await llm.chat(messages, schemas, trace=trace, step=f"round {i + 1}")
-            if not reply.tool_calls:
-                return reply.content or ""
-            messages.append(reply.raw_message)
-            for call in reply.tool_calls:
-                result = await self.call_tool(call.name, call.arguments, emit, record)
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call.id,
-                        "content": spotlight(f"tool:{call.name}",
-                                             json.dumps(result, default=str)[:MAX_TOOL_RESULT_CHARS]),
-                    }
-                )
-        messages.append({"role": "user", "content": "Summarize what you found so far."})
-        reply = await llm.chat(messages, trace=trace, step="summarize")
-        return reply.content or ""
+        return await run_agent_graph(self, query, emit, data, trace, thread_id)
 
 
 def _short(args: dict[str, Any]) -> str:

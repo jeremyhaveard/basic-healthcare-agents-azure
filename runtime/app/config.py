@@ -65,6 +65,15 @@ class Settings(BaseSettings):
     # (only that identity has read access). Empty -> use synthea_db_path directly (local dev).
     synthea_db_blob_url: str = ""
 
+    # ---- durable state --------------------------------------------------------
+    # Azure Cosmos DB (serverless) for LangGraph checkpoints and A2A tasks; each service has its own
+    # container. Empty -> in memory (local development; lost on restart).
+    cosmos_endpoint: str = ""
+    cosmos_database: str = "agent-state"
+    cosmos_container: str = ""
+    # Blob container for uploaded protocol PDFs (orchestrator only). Empty -> in memory.
+    protocol_blob_container_url: str = ""
+
     # ---- prompt-injection defences ------------------------------------------
     # Azure AI Content Safety endpoint for Prompt Shields. Empty -> shields off (local dev).
     content_safety_endpoint: str = ""

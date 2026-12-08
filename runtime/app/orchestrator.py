@@ -1,4 +1,4 @@
-"""Orchestrator: discovers agents via their Agent Cards and calls them over A2A.
+"""Orchestrator: discovers agents via their Agent Cards and calls them over A2A (a LangGraph graph).
 
 It plans which agents to call (LLM tool-calling, or keyword rules in mock
 mode), runs EHR first when patient context is needed, fans out to the other
@@ -12,13 +12,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import operator
 import re
 import time
 import uuid
+from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import asdict, dataclass, field
+from typing import Annotated, Any, TypedDict
 
 import httpx
 from google.protobuf.json_format import MessageToDict
@@ -28,12 +30,16 @@ from a2a.client.card_resolver import parse_agent_card
 from a2a.helpers.proto_helpers import new_data_part, new_raw_part, new_text_part
 from a2a.types import AgentCard, Message, Role, SendMessageRequest
 from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
+from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import Runtime
+from langgraph.types import Overwrite
 
 from app.agents.a2a_server import LLM_TRACE_TYPE
+from app.agents.graph import append_capped
 from app import protocols
-from app.auth import current_user
+from app.auth import audit, current_user
 from app.obo import token_for
-from app.security.sanitize import UNTRUSTED_RULE, spotlight
+from app.security.sanitize import UNTRUSTED_RULE, sanitize_output, spotlight
 from app.security.schemas import validate_agent_data
 from app.config import get_settings
 from app.llm import get_llm
@@ -79,6 +85,8 @@ class Orchestrator:
         self._agents: dict[str, RegisteredAgent] = {}
         self._lock = asyncio.Lock()
         self._http = httpx.AsyncClient(timeout=httpx.Timeout(120, connect=10))
+        self._graph = None
+        self._locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)  # one run per conversation
 
     # ----------------------------------------------------------- discovery
     async def agents(self) -> dict[str, RegisteredAgent]:
@@ -175,20 +183,217 @@ class Orchestrator:
         return result
 
     # ------------------------------------------------------------ routing
-    async def run(self, query: str, emit: Emit, target: str = "auto") -> str:
-        await self.agents()
-        if target in AGENT_SLUGS:
-            await emit({"type": "plan", "agents": [target], "reason": "Direct call selected in UI"})
-            res = await self.call_agent(target, query, None, emit)
-            return res.text
-        llm = get_llm()
-        if llm is None:
-            return await self._run_mock(query, emit)
-        return await self._run_llm(llm, query, emit)
+    # The orchestrator is a LangGraph graph, checkpointed after every step to the orchestrator's own
+    # store (Cosmos DB in Azure), keyed by user + conversation:
+    #
+    #   START -> direct ----------------------------> call_agents -> finish
+    #         -> mock_route --------> call_agents (EHR first, then the others) -> compose -> finish
+    #         -> llm <-> call_agents ... -> (no more tool calls) -> finish   (summarize after 4 rounds)
+    #
+    # The conversation (questions, answers, last patient context) carries over between turns, and a run
+    # interrupted by a restart resumes from its last completed step without calling agents again.
 
-    async def _fan_out(self, calls: list[tuple[str, str]], data, emit: Emit) -> list[AgentCallResult]:
+    @property
+    def graph(self):
+        from app.durable import get_checkpointer
+
+        saver = get_checkpointer()
+        if self._graph is None or self._graph.checkpointer is not saver:
+            self._graph = self._build_graph(saver)
+        return self._graph
+
+    def _build_graph(self, checkpointer):
+        async def direct(state: OrchState, runtime: Runtime[OrchContext]) -> dict[str, Any]:
+            await runtime.context.emit({"type": "plan", "agents": [state["target"]],
+                                        "reason": "Direct call selected in UI"})
+            return {"mode": "direct", "pending": [{"slug": state["target"], "question": state["question"]}]}
+
+        async def mock_route(state: OrchState, runtime: Runtime[OrchContext]) -> dict[str, Any]:
+            q = state["question"]
+            ql = q.lower()
+            wants = {
+                "ehr": bool(re.search(r"patient|claim|cost|medication|condition|lab|encounter|history|"
+                                      r"[0-9a-f]{8}-[0-9a-f]{4}", ql)) or _looks_like_name(q),
+                "trials": bool(re.search(r"trial|study|studies|protocol|nct\d|eligib|enrol|recruit", ql)),
+                "pophealth": bool(re.search(r"county|prevalence|census|cdc|demograph|population|fips|"
+                                            r"state average|compare|social|income|poverty", ql)),
+            }
+            if not any(wants.values()):
+                wants["pophealth"] = True
+            selected = [s for s in AGENT_SLUGS if wants[s]]
+            reason = "Keyword routing (mock mode: no LLM configured)"
+            if not wants["ehr"] and state.get("patient_context") and len(selected) > 0:
+                reason += "; patient context from earlier in this conversation is attached"
+            await runtime.context.emit({"type": "plan", "agents": selected, "reason": reason})
+            others = [{"slug": s, "question": q} for s in ("trials", "pophealth") if wants[s]]
+            if wants["ehr"]:
+                return {"mode": "mock", "pending": [{"slug": "ehr", "question": q}], "followups": others}
+            return {"mode": "mock", "pending": others, "followups": []}
+
+        async def llm_round(state: OrchState, runtime: Runtime[OrchContext]) -> dict[str, Any]:
+            tools = await self._agent_tools()
+            messages = [{"role": "system", "content": f"{ORCHESTRATOR_PROMPT}\n\n{UNTRUSTED_RULE}"},
+                        *_history(state.get("transcript", [])),
+                        {"role": "user", "content": state["question"]},
+                        *state.get("messages", [])]
+            rounds = state.get("rounds", 0) + 1
+            reply = await get_llm().chat(messages, tools, trace=runtime.context.trace, step=f"round {rounds}")
+            update: dict[str, Any] = {"mode": "llm", "rounds": rounds, "messages": [reply.raw_message]}
+            if not reply.tool_calls:
+                update["answer"] = reply.content or ""
+                return update
+            pending = [{"slug": tc.name.removeprefix("ask_"), "question": tc.arguments.get("question") or
+                        state["question"], "tool_call_id": tc.id} for tc in reply.tool_calls]
+            if not state.get("planned"):
+                await runtime.context.emit({"type": "plan", "agents": [p["slug"] for p in pending],
+                                            "reason": "LLM routing"})
+            return {**update, "pending": pending, "planned": True}
+
+        async def call_agents(state: OrchState, runtime: Runtime[OrchContext]) -> dict[str, Any]:
+            emit = runtime.context.emit
+            pending = [p for p in state.get("pending", []) if p["slug"] in AGENT_SLUGS]
+            context = state.get("patient_context")
+            results = await self._fan_out([(p["slug"], p["question"]) for p in pending],
+                                          context, emit, state.get("conversation_id"))
+            update: dict[str, Any] = {"pending": [], "results": [asdict(r) for r in results]}
+            for r in results:
+                if r.slug == "ehr" and r.data and r.data.get("type") == "patient_context":
+                    update["patient_context"] = await self._safe_context(r.data, emit)
+            if state.get("mode") == "llm":
+                update["messages"] = [{"role": "tool", "tool_call_id": p["tool_call_id"],
+                                       "content": spotlight(f"agent:{r.slug}", r.text[:12000])}
+                                      for p, r in zip(pending, results)]
+            if state.get("mode") == "mock" and state.get("followups"):
+                update["pending"], update["followups"] = state["followups"], []
+            if state.get("mode") == "direct":
+                update["answer"] = results[0].text if results else ""
+            return update
+
+        async def compose(state: OrchState) -> dict[str, Any]:
+            titles = {"ehr": "🩺 Patient record & claims", "trials": "🧪 Clinical trials",
+                      "pophealth": "📊 Population health"}
+            sections = [f"## {titles[r['slug']]}\n\n{r['text']}" for r in state.get("results", [])]
+            sections.append("---\n_Synthetic data for demonstration only — not medical advice._")
+            return {"answer": "\n\n".join(sections)}
+
+        async def summarize(state: OrchState, runtime: Runtime[OrchContext]) -> dict[str, Any]:
+            messages = [{"role": "system", "content": f"{ORCHESTRATOR_PROMPT}\n\n{UNTRUSTED_RULE}"},
+                        {"role": "user", "content": state["question"]}, *state.get("messages", [])]
+            reply = await get_llm().chat(messages, trace=runtime.context.trace, step="summarize")
+            return {"answer": reply.content or ""}
+
+        async def finish(state: OrchState) -> dict[str, Any]:
+            answer, removed = sanitize_output(state.get("answer") or "")
+            if removed:
+                audit("output_sanitized", agent="orchestrator", removed=removed)
+            return {"answer": answer, "transcript": [{"role": "user", "text": state["question"]},
+                                                     {"role": "assistant", "text": answer}]}
+
+        def start(state: OrchState) -> str:
+            if state.get("target") in AGENT_SLUGS:
+                return "direct"
+            return "mock_route" if get_llm() is None else "llm"
+
+        def after_llm(state: OrchState) -> str:
+            return "call_agents" if state.get("pending") else "finish"
+
+        def after_calls(state: OrchState) -> str:
+            if state.get("pending"):
+                return "call_agents"
+            mode = state.get("mode")
+            if mode == "llm":
+                return "summarize" if state.get("rounds", 0) >= MAX_ORCHESTRATOR_ROUNDS else "llm"
+            return "compose" if mode == "mock" else "finish"
+
+        g = StateGraph(OrchState, context_schema=OrchContext)
+        for name, fn in [("direct", direct), ("mock_route", mock_route), ("llm", llm_round),
+                         ("call_agents", call_agents), ("compose", compose), ("summarize", summarize),
+                         ("finish", finish)]:
+            g.add_node(name, fn)
+        g.add_conditional_edges(START, start, ["direct", "mock_route", "llm"])
+        g.add_edge("direct", "call_agents")
+        g.add_edge("mock_route", "call_agents")
+        g.add_conditional_edges("llm", after_llm, ["call_agents", "finish"])
+        g.add_conditional_edges("call_agents", after_calls, ["call_agents", "llm", "summarize", "compose", "finish"])
+        g.add_edge("compose", "finish")
+        g.add_edge("summarize", "finish")
+        g.add_edge("finish", END)
+        return g.compile(checkpointer=checkpointer, name="orchestrator")
+
+    async def _agent_tools(self) -> list[dict[str, Any]]:
+        tools = []
+        for slug, a in (await self.agents()).items():
+            skills = "; ".join(f"{s.name}: {s.description}" for s in a.card.skills)
+            tools.append({"type": "function", "function": {
+                "name": f"ask_{slug}",
+                "description": f"{a.card.name}. {a.card.description} Skills: {skills}",
+                "parameters": {"type": "object", "properties": {"question": {"type": "string"}},
+                               "required": ["question"]}}})
+        return tools
+
+    def _config(self, conversation_id: str) -> dict[str, Any]:
+        from app.durable import thread_id
+
+        user = current_user.get()
+        return {"configurable": {"thread_id": thread_id(user.oid if user else "anonymous", conversation_id,
+                                                        "orchestrator")}}
+
+    async def run(self, query: str, emit: Emit, target: str = "auto", conversation_id: str | None = None) -> str:
+        """Answers one question in a conversation (a new one if no id is given)."""
+        from app.durable import get_checkpointer
+
+        await self.agents()
+        conversation_id = conversation_id or uuid.uuid4().hex
+        config = self._config(conversation_id)
+        store = get_checkpointer().description
+        async with self._locks[config["configurable"]["thread_id"]]:
+            snapshot = await self.graph.aget_state(config)
+            values = snapshot.values if snapshot else {}
+            if snapshot and snapshot.next and values.get("question") == query and values.get("target") == target:
+                done = [r["slug"] for r in values.get("results", [])]
+                await emit({"type": "durability", "resumed": True, "store": store,
+                            "detail": f"Resuming an interrupted run from its last checkpoint (next step: "
+                                      f"{', '.join(snapshot.next)}). Agent calls already completed are reused"
+                                      + (f": {', '.join(done)}" if done else ": none yet")})
+                run_input = None
+            else:
+                turns = len(values.get("transcript", [])) // 2
+                await emit({"type": "durability", "resumed": False, "store": store, "turns": turns,
+                            "detail": f"Conversation state from {store}: {turns} earlier turn(s)"
+                                      + (", plus the last patient context" if values.get("patient_context") else "")})
+                run_input = {"question": query, "target": target, "conversation_id": conversation_id,
+                             "messages": Overwrite([]), "results": Overwrite([]), "pending": [], "followups": [],
+                             "rounds": 0, "planned": False, "answer": None, "mode": ""}
+            trace_fn = _orchestrator_trace(emit)
+            async for chunk in self.graph.astream(run_input, config, context=OrchContext(emit=emit, trace=trace_fn),
+                                                  stream_mode="checkpoints", durability="sync"):
+                meta = chunk.get("metadata") or {}
+                await emit({"type": "checkpoint", "agent": "orchestrator", "step": meta.get("step"),
+                            "source": meta.get("source"), "next": list(chunk.get("next") or []), "store": store})
+            final = (await self.graph.aget_state(config)).values
+        return final.get("answer") or ""
+
+    async def conversation(self, conversation_id: str) -> dict[str, Any]:
+        """Saved turns of one of the current user's conversations, and any run that didn't finish."""
+        snapshot = await self.graph.aget_state(self._config(conversation_id))
+        values = snapshot.values if snapshot else {}
+        interrupted = None
+        if snapshot and snapshot.next and values.get("question"):
+            interrupted = {"question": values["question"], "target": values.get("target", "auto"),
+                           "next": list(snapshot.next)}
+        return {"conversation_id": conversation_id, "turns": values.get("transcript", []),
+                "interrupted": interrupted}
+
+    async def forget(self, conversation_id: str) -> None:
+        from app.durable import get_checkpointer
+
+        await get_checkpointer().adelete_thread(self._config(conversation_id)["configurable"]["thread_id"])
+
+    async def _fan_out(self, calls: list[tuple[str, str]], data, emit: Emit,
+                       context_id: str | None = None) -> list[AgentCallResult]:
         results = await asyncio.gather(
-            *(self.call_agent(slug, q, data, emit) for slug, q in calls), return_exceptions=True)
+            *(self.call_agent(slug, q, None if slug == "ehr" else data, emit, context_id) for slug, q in calls),
+            return_exceptions=True)
         out = []
         for (slug, _q), r in zip(calls, results):
             if isinstance(r, Exception):
@@ -209,75 +414,41 @@ class Orchestrator:
             await emit({"type": "error", "agent": "ehr", "message": f"Not forwarded: {problem}"})
         return safe
 
-    async def _run_mock(self, query: str, emit: Emit) -> str:
-        q = query.lower()
-        wants = {
-            "ehr": bool(re.search(r"patient|claim|cost|medication|condition|lab|encounter|history|"
-                                  r"[0-9a-f]{8}-[0-9a-f]{4}", q)) or _looks_like_name(query),
-            "trials": bool(re.search(r"trial|study|studies|protocol|nct\d|eligib|enrol|recruit", q)),
-            "pophealth": bool(re.search(r"county|prevalence|census|cdc|demograph|population|fips|"
-                                        r"state average|compare|social|income|poverty", q)),
-        }
-        if not any(wants.values()):
-            wants["pophealth"] = True
-        selected = [s for s in AGENT_SLUGS if wants[s]]
-        await emit({"type": "plan", "agents": selected,
-                    "reason": "Keyword routing (mock mode: no LLM configured)"})
 
-        results: list[AgentCallResult] = []
-        context = None
-        if wants["ehr"]:
-            ehr = (await self._fan_out([("ehr", query)], None, emit))[0]
-            results.append(ehr)
-            context = await self._safe_context(ehr.data, emit)
-        others = [(s, query) for s in ("trials", "pophealth") if wants[s]]
-        if others:
-            results += await self._fan_out(others, context, emit)
+MAX_ORCHESTRATOR_ROUNDS = 4
+HISTORY_TURNS = 3
 
-        titles = {"ehr": "🩺 Patient record & claims", "trials": "🧪 Clinical trials",
-                  "pophealth": "📊 Population health"}
-        sections = [f"## {titles[r.slug]}\n\n{r.text}" for r in results]
-        sections.append("---\n_Synthetic data for demonstration only — not medical advice._")
-        return "\n\n".join(sections)
 
-    async def _run_llm(self, llm, query: str, emit: Emit) -> str:
-        agents = await self.agents()
-        tools = []
-        for slug, a in agents.items():
-            skills = "; ".join(f"{s.name}: {s.description}" for s in a.card.skills)
-            tools.append({"type": "function", "function": {
-                "name": f"ask_{slug}",
-                "description": f"{a.card.name}. {a.card.description} Skills: {skills}",
-                "parameters": {"type": "object", "properties": {"question": {"type": "string"}},
-                               "required": ["question"]}}})
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": f"{ORCHESTRATOR_PROMPT}\n\n{UNTRUSTED_RULE}"},
-            {"role": "user", "content": query},
-        ]
-        async def trace(event: dict[str, Any]) -> None:
-            await emit({"type": "llm_call", "agent": "orchestrator", **event})
+class OrchState(TypedDict, total=False):
+    question: str
+    target: str
+    conversation_id: str
+    mode: str  # direct | mock | llm
+    transcript: Annotated[list[dict[str, str]], append_capped]  # finished turns: {"role", "text"}
+    messages: Annotated[list[dict[str, Any]], operator.add]  # this run's LLM messages
+    pending: list[dict[str, Any]]  # agent calls for the next call_agents step
+    followups: list[dict[str, Any]]  # mock mode: calls that wait for the EHR patient context
+    results: Annotated[list[dict[str, Any]], operator.add]  # this run's agent results
+    patient_context: dict[str, Any] | None  # last validated patient context in this conversation
+    rounds: int
+    planned: bool
+    answer: str | None
 
-        patient_context = None
-        planned = False
-        for i in range(4):
-            reply = await llm.chat(messages, tools, trace=trace, step=f"round {i + 1}")
-            if not reply.tool_calls:
-                return reply.content or ""
-            calls = [(tc, tc.name.removeprefix("ask_")) for tc in reply.tool_calls]
-            if not planned:
-                await emit({"type": "plan", "agents": [s for _, s in calls], "reason": "LLM routing"})
-                planned = True
-            messages.append(reply.raw_message)
-            results = await self._fan_out(
-                [(slug, tc.arguments.get("question", query)) for tc, slug in calls],
-                patient_context, emit)
-            for (tc, _slug), res in zip(calls, results):
-                if res.data and res.data.get("type") == "patient_context":
-                    patient_context = await self._safe_context(res.data, emit)
-                messages.append({"role": "tool", "tool_call_id": tc.id,
-                                 "content": spotlight(f"agent:{res.slug}", res.text[:12000])})
-        reply = await llm.chat(messages, trace=trace, step="summarize")
-        return reply.content or ""
+
+@dataclass
+class OrchContext:
+    emit: Emit
+    trace: Any = None
+
+
+def _history(transcript: list[dict[str, str]]) -> list[dict[str, str]]:
+    return [{"role": t["role"], "content": t["text"]} for t in transcript[-2 * HISTORY_TURNS:]]
+
+
+def _orchestrator_trace(emit: Emit):
+    async def trace(event: dict[str, Any]) -> None:
+        await emit({"type": "llm_call", "agent": "orchestrator", **event})
+    return trace
 
 
 def _data_part(parts, kind: str) -> dict[str, Any] | None:

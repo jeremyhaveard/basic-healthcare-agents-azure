@@ -29,3 +29,12 @@ output "service_apps" {
 output "ehr_data_blob" {
   value = azurerm_storage_blob.synthea.url
 }
+
+output "state_store" {
+  description = "Cosmos DB account and containers holding LangGraph checkpoints and A2A tasks."
+  value = {
+    account    = azurerm_cosmosdb_account.state.name
+    database   = local.state_database
+    containers = [for c in azurerm_cosmosdb_sql_container.state : c.name]
+  }
+}

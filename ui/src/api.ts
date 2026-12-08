@@ -40,6 +40,14 @@ export interface Health {
   status: string
   llm_provider: string
   ehr_db: boolean
+  state_store?: string
+}
+
+/** A saved conversation (from the orchestrator's LangGraph checkpoints). */
+export interface SavedConversation {
+  conversation_id: string
+  turns: { role: 'user' | 'assistant'; text: string }[]
+  interrupted: { question: string; target: string; next: string[] } | null
 }
 
 /** OpenAI-style chat message as sent to / returned by the LLM endpoint. */
@@ -90,6 +98,9 @@ export type ChatEvent =
   | LlmCallEvent
   | { type: 'auth'; user: Me; detail: string }
   | { type: 'shield'; checked: boolean; attack: boolean; detail: string }
+  | { type: 'conversation'; conversation_id: string }
+  | { type: 'durability'; resumed: boolean; store: string; detail: string; turns?: number }
+  | { type: 'checkpoint'; agent: string; step: number; source?: string; next: string[]; store: string }
   | { type: 'answer'; text: string }
   | { type: 'error'; message: string; agent?: string }
   | { type: 'done' }
@@ -111,6 +122,8 @@ export const api = {
   health: async (): Promise<Health> => (await fetch('/api/health')).json(),
   agents: () => getJson<AgentInfo[]>('/api/agents'),
 
+  conversation: (id: string) => getJson<SavedConversation>(`/api/conversations/${encodeURIComponent(id)}`),
+
   async uploadProtocol(file: File): Promise<{ doc_id: string; filename: string; pages: number }> {
     const body = new FormData()
     body.append('file', file)
@@ -121,7 +134,7 @@ export const api = {
 
   /** POST a chat message and invoke onEvent for every SSE event until the stream ends. */
   async chat(
-    req: { message: string; target: string; protocol_doc_id?: string },
+    req: { message: string; target: string; protocol_doc_id?: string; conversation_id?: string },
     onEvent: (e: ChatEvent) => void,
     signal?: AbortSignal,
   ): Promise<void> {

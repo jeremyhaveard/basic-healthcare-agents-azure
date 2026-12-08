@@ -14,6 +14,7 @@ interface AgentCall {
   result?: Result
   tools: string[]
   decisions: string[]
+  state: string[] // checkpoint / resume lines from the agent's LangGraph run
   progress: string[]
   llm: LlmCallEvent[]
   error?: string
@@ -23,15 +24,18 @@ interface Orchestration {
   plan?: Extract<ChatEvent, { type: 'plan' }>
   user?: Extract<ChatEvent, { type: 'auth' }>
   shield?: Extract<ChatEvent, { type: 'shield' }>
+  durability?: Extract<ChatEvent, { type: 'durability' }>
+  checkpoints: number
   llm: LlmCallEvent[]
   answered: boolean
 }
 
 const DECISION = /^(🔒|🔎|🛡️|🧱|🧹)/
+const STATE = /^(💾|⏯️)/
 
 /** Folds the raw event stream into one record per A2A call (an agent can be called more than once). */
 function group(entries: TraceEntry[]): { orch: Orchestration; calls: AgentCall[] } {
-  const orch: Orchestration = { llm: [], answered: false }
+  const orch: Orchestration = { llm: [], answered: false, checkpoints: 0 }
   const calls: AgentCall[] = []
   const open: Record<string, AgentCall> = {}
   for (const { id, event: e } of entries) {
@@ -39,8 +43,10 @@ function group(entries: TraceEntry[]): { orch: Orchestration; calls: AgentCall[]
     else if (e.type === 'auth') orch.user = e
     else if (e.type === 'shield') orch.shield = e
     else if (e.type === 'answer') orch.answered = true
+    else if (e.type === 'durability') orch.durability = e
+    else if (e.type === 'checkpoint') orch.checkpoints++
     else if (e.type === 'a2a_request') {
-      const call: AgentCall = { id, agent: e.agent, request: e, tools: [], decisions: [], progress: [], llm: [] }
+      const call: AgentCall = { id, agent: e.agent, request: e, tools: [], decisions: [], state: [], progress: [], llm: [] }
       calls.push(call)
       open[e.agent] = call
     } else if (e.type === 'llm_call') {
@@ -55,6 +61,7 @@ function group(entries: TraceEntry[]): { orch: Orchestration; calls: AgentCall[]
         const tool = e.text.match(/^Calling tool `([^`]+)`.*?( via MCP server \S+)?$/)
         if (tool) call.tools.push(tool[1] + (tool[2] ? ` →${tool[2].replace(' via MCP server', ' MCP')}` : ''))
         else if (DECISION.test(e.text)) call.decisions.push(e.text)
+        else if (STATE.test(e.text)) call.state.push(e.text)
         else call.progress.push(e.text)
       }
     }
@@ -135,6 +142,9 @@ function CallCard({ call, n }: { call: AgentCall; n: number }) {
             <code key={i} className="mr-1 inline-block rounded bg-slate-100 px-1 text-[10px]">{t}</code>
           )) : <span className="text-slate-400">none yet</span>}
         </Row>
+        <Row label="State" hint="The agent's LangGraph run is checkpointed to its own store, per user and conversation.">
+          {call.state.length ? <ul className="space-y-0.5">{call.state.map((d, i) => <li key={i}>{d}</li>)}</ul> : '—'}
+        </Row>
         <Row label="Access decisions" hint="Where the access policy changed what the agent could return.">
           {call.decisions.length
             ? <ul className="space-y-0.5">{call.decisions.map((d, i) => <li key={i}>{d}</li>)}</ul>
@@ -172,6 +182,12 @@ export function AgentCalls({ entries }: { entries: TraceEntry[] }) {
           </Row>
           <Row label="Routing" hint="Which agents the orchestrator chose and why.">
             {orch.plan ? <>{orch.plan.agents.join(' → ')} <span className="text-slate-500">· {orch.plan.reason}</span></> : '—'}
+          </Row>
+          <Row label="Durable state" hint="LangGraph checkpoints: the conversation survives restarts, and an interrupted run resumes where it stopped.">
+            {orch.durability
+              ? <>{orch.durability.resumed ? '⏯️ ' : '💾 '}{orch.durability.detail}
+                  {orch.checkpoints > 0 && <span className="text-slate-500"> · {orch.checkpoints} checkpoint{orch.checkpoints > 1 ? 's' : ''} saved this run</span>}</>
+              : '—'}
           </Row>
           <Row label="LLM usage" hint="The orchestrator's own planning and synthesis calls.">{tokens(orch.llm)}</Row>
           <Row label="Agent calls">{calls.length} over A2A · {orch.answered ? 'final answer synthesized' : 'in progress…'}</Row>

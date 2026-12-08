@@ -5,6 +5,7 @@ Routes:
   /agents/<slug>/                               A2A JSON-RPC endpoint (per agent, Entra bearer token)
   /api/chat                                     UI chat -> orchestrator, streamed as SSE
   /api/agents, /api/me, /api/protocols          Entra bearer token required
+  /api/conversations/<id>                       saved conversation (GET) / forget it (DELETE)
   /api/health, /api/auth-config                 public
 """
 
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from contextlib import asynccontextmanager
 import logging
 import os
@@ -21,7 +23,7 @@ from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Request, U
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from app import protocols
+from app import durable, protocols
 from app.auth import AuthError, UserContext, audit, authenticate, current_user
 from app.agents.a2a_server import BearerAuthMiddleware, build_agent_app
 from app.agents.ehr import EhrClaimsAgent
@@ -59,13 +61,16 @@ SERVED_AGENTS = list(AGENT_CLASSES) if ROLE == "all" else [ROLE.split(":", 1)[1]
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    if SERVE_MCP_EHR:
-        from app.mcp_servers import ehr as mcp_ehr
+    try:
+        if SERVE_MCP_EHR:
+            from app.mcp_servers import ehr as mcp_ehr
 
-        async with mcp_ehr.lifespan():
+            async with mcp_ehr.lifespan():
+                yield
+        else:
             yield
-    else:
-        yield
+    finally:
+        await durable.close()
 
 
 app = FastAPI(title=f"Healthcare A2A Runtime ({ROLE})", version="0.2.0", lifespan=lifespan,
@@ -103,6 +108,8 @@ async def health() -> dict[str, Any]:
     out: dict[str, Any] = {"status": "ok", "role": ROLE, "llm_provider": settings.effective_llm_provider}
     if SERVE_MCP_EHR:
         out["ehr_db"] = settings.synthea_db_path.exists()
+    if SERVE_API or SERVED_AGENTS:
+        out["state_store"] = durable.get_checkpointer().description
     return out
 
 
@@ -127,11 +134,11 @@ async def list_agents(_: UserContext = Depends(get_user)) -> list[dict[str, Any]
 
 
 @api.post("/api/protocols")
-async def upload_protocol(file: UploadFile = File(...), _: UserContext = Depends(get_user)) -> dict[str, Any]:
+async def upload_protocol(file: UploadFile = File(...), user: UserContext = Depends(get_user)) -> dict[str, Any]:
     if not (file.filename or "").lower().endswith(".pdf"):
         raise HTTPException(400, "Only PDF files are supported")
     try:
-        doc = protocols.add_pdf(file.filename, await file.read())
+        doc = protocols.add_pdf(file.filename, await file.read(), owner=user.oid)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except Exception as exc:  # pypdf raises many error types on malformed files
@@ -143,14 +150,18 @@ async def upload_protocol(file: UploadFile = File(...), _: UserContext = Depends
         audit("upload_blocked", reason="prompt_shield")
         raise HTTPException(400, "This PDF was blocked: Prompt Shields flagged content that looks like "
                                  "instructions aimed at the AI (possible prompt injection).")
+    await protocols.persist(doc)  # Blob Storage in Azure, under this user's path
     return {"doc_id": doc.id, "filename": doc.filename, "pages": doc.pages,
-            "prompt_shield": "passed" if verdict.checked else verdict.note}
+            "prompt_shield": "passed" if verdict.checked else verdict.note,
+            "stored": "Azure Blob Storage" if protocols.durable() else "memory"}
 
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     target: str = "auto"  # "auto" (orchestrator) or an agent slug
     protocol_doc_id: str | None = None
+    # Client-generated id of the conversation; the server scopes it to the signed-in user.
+    conversation_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9-]{8,64}$")
 
 
 @api.post("/api/chat")
@@ -161,6 +172,7 @@ async def chat(req: ChatRequest, user: UserContext = Depends(get_user)) -> Strea
     if req.protocol_doc_id:
         message += f"\n\n(Uploaded protocol document id: {req.protocol_doc_id})"
     audit("chat", target=req.target)  # never log prompt bodies
+    conversation_id = req.conversation_id or uuid.uuid4().hex
 
     queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
@@ -169,7 +181,12 @@ async def chat(req: ChatRequest, user: UserContext = Depends(get_user)) -> Strea
 
     async def worker() -> None:
         current_user.set(user)  # the streaming task may run outside the request's context
-        current_protocol.set(req.protocol_doc_id)
+        if req.protocol_doc_id:  # only the user's own upload; reloaded from Blob Storage after a restart
+            doc = await protocols.load(req.protocol_doc_id, user.oid)
+            current_protocol.set(doc.id if doc else None)
+            if doc is None:
+                await emit({"type": "error", "message": "The attached protocol document was not found."})
+        await emit({"type": "conversation", "conversation_id": conversation_id})
         await emit({"type": "auth", "user": user.public_claims(),
                     "detail": ("Entra ID access token validated by the runtime (signature, issuer, audience, "
                                "expiry, scope) and forwarded as a bearer token on every A2A call")
@@ -184,7 +201,7 @@ async def chat(req: ChatRequest, user: UserContext = Depends(get_user)) -> Strea
                 await emit({"type": "answer", "text": "This request was blocked: it looks like an attempt to "
                                                       "override the assistant's instructions."})
                 return
-            answer = await get_orchestrator().run(message, emit, target=req.target)
+            answer = await get_orchestrator().run(message, emit, target=req.target, conversation_id=conversation_id)
             answer, removed = sanitize_output(answer)
             if removed:
                 audit("output_sanitized", agent="orchestrator", removed=removed)
@@ -207,6 +224,25 @@ async def chat(req: ChatRequest, user: UserContext = Depends(get_user)) -> Strea
 
     return StreamingResponse(stream(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+def _conversation_id(conversation_id: str) -> str:
+    if not durable.CONVERSATION_ID.match(conversation_id):
+        raise HTTPException(400, "Invalid conversation id")
+    return conversation_id
+
+
+@api.get("/api/conversations/{conversation_id}")
+async def get_conversation(conversation_id: str, _: UserContext = Depends(get_user)) -> dict[str, Any]:
+    """The signed-in user's saved conversation (from the LangGraph checkpoints)."""
+    return await get_orchestrator().conversation(_conversation_id(conversation_id))
+
+
+@api.delete("/api/conversations/{conversation_id}", status_code=204)
+async def delete_conversation(conversation_id: str, _: UserContext = Depends(get_user)) -> None:
+    """Deletes the orchestrator's checkpoints for this conversation (agents' copies expire by TTL)."""
+    await get_orchestrator().forget(_conversation_id(conversation_id))
+    audit("conversation_deleted")
 
 
 if SERVE_API:

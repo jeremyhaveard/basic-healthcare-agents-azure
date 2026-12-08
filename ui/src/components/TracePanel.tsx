@@ -39,6 +39,12 @@ function describe(e: ChatEvent): { agent: string; title: string; detail?: string
       }
     case 'shield':
       return { agent: 'orchestrator', title: e.attack ? '🛡️ Prompt Shields: blocked' : '🛡️ Prompt Shields', detail: e.detail }
+    case 'durability':
+      return { agent: 'orchestrator', title: e.resumed ? '⏯️ Resumed from checkpoint' : '💾 Conversation state loaded', detail: e.detail }
+    case 'checkpoint':
+      return { agent: 'orchestrator', title: `💾 Checkpoint · step ${e.step}`, detail: `${e.next.length ? `next: ${e.next.join(', ')}` : 'run complete'} · ${e.store}` }
+    case 'conversation':
+      return { agent: 'orchestrator', title: 'Conversation', detail: e.conversation_id }
     case 'agent_auth':
       return { agent: e.agent, title: `🔐 Agent validated token: ${e.name}`, detail: e.policy }
     case 'llm_call':

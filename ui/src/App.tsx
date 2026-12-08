@@ -7,6 +7,18 @@ import { TracePanel, type TraceEntry } from './components/TracePanel'
 
 let nextId = 1
 
+/** The conversation id is remembered per signed-in user, so a reload (or a restart of the backend, which
+ *  scales to zero) picks the conversation up again from the orchestrator's LangGraph checkpoints. */
+const conversationKey = (oid: string) => `conversation:${oid}`
+function storedConversation(oid: string): string {
+  let id = localStorage.getItem(conversationKey(oid))
+  if (!id) {
+    id = crypto.randomUUID()
+    localStorage.setItem(conversationKey(oid), id)
+  }
+  return id
+}
+
 export default function App() {
   // undefined = still checking, null = signed out
   const [me, setMe] = useState<Me | null | undefined>(undefined)
@@ -18,6 +30,7 @@ export default function App() {
   const [trace, setTrace] = useState<TraceEntry[]>([])
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
+  const [conversationId, setConversationId] = useState<string>()
   const abortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
@@ -26,7 +39,19 @@ export default function App() {
       .then(({ enabled, account }) => (enabled && !account ? null : api.me()))
       .then((user) => {
         setMe(user)
-        if (user) api.agents().then(setAgents).catch((e) => setAgentError(`Could not load agents: ${e.message}`))
+        if (user) {
+          api.agents().then(setAgents).catch((e) => setAgentError(`Could not load agents: ${e.message}`))
+          const id = storedConversation(user.oid)
+          setConversationId(id)
+          api.conversation(id).then((saved) => {
+            const restored: ChatMessage[] = saved.turns.map((t) => ({ id: nextId++, role: t.role, text: t.text, restored: true }))
+            if (saved.interrupted) {
+              restored.push({ id: nextId++, role: 'user', text: saved.interrupted.question, target: saved.interrupted.target, restored: true })
+              restored.push({ id: nextId++, role: 'assistant', text: '', restored: true, resume: saved.interrupted })
+            }
+            setMessages(restored)
+          }).catch((e) => console.warn('could not restore conversation', e))
+        }
       })
       .catch((e) => {
         console.error('sign-in failed', e)
@@ -38,8 +63,19 @@ export default function App() {
     setMessages((ms) => ms.map((m) => (m.id === id ? fn(m) : m)))
   }
 
-  async function send(text: string, protocolDocId?: string) {
-    const userMsg: ChatMessage = { id: nextId++, role: 'user', text, target }
+  function newChat() {
+    if (!me) return
+    const id = crypto.randomUUID()
+    localStorage.setItem(conversationKey(me.oid), id)
+    setConversationId(id)
+    setMessages([])
+    setTrace([])
+  }
+
+  async function send(text: string, protocolDocId?: string, targetOverride?: string) {
+    const target_ = targetOverride ?? target
+    setMessages((ms) => ms.filter((m) => !m.resume)) // a resumed or new question replaces the resume prompt
+    const userMsg: ChatMessage = { id: nextId++, role: 'user', text, target: target_ }
     const reply: ChatMessage = { id: nextId++, role: 'assistant', text: '', pending: true, status: ['Discovering agents…'] }
     setMessages((ms) => [...ms, userMsg, reply])
     setTrace([])
@@ -72,7 +108,7 @@ export default function App() {
     }
 
     try {
-      await api.chat({ message: text, target, protocol_doc_id: protocolDocId }, onEvent, ctrl.signal)
+      await api.chat({ message: text, target: target_, protocol_doc_id: protocolDocId, conversation_id: conversationId }, onEvent, ctrl.signal)
     } catch (err) {
       if (!ctrl.signal.aborted) patchAssistant(reply.id, (m) => ({ ...m, error: String(err) }))
     } finally {
@@ -95,6 +131,13 @@ export default function App() {
           </span>
         )}
         <div className="ml-auto flex items-center gap-3 text-sm">
+          {me && (
+            <button onClick={newChat} disabled={busy}
+              title="Start a new conversation. Conversations are saved (LangGraph checkpoints) and come back after a reload."
+              className="rounded-md border border-slate-300 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40">
+              New chat
+            </button>
+          )}
           {me && <span className="text-slate-600" title={me.username}>👤 {me.name}</span>}
           {me && (
             <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] text-indigo-700"
@@ -122,7 +165,8 @@ export default function App() {
       {me && (
         <div className="grid min-h-0 flex-1 grid-cols-[300px_minmax(0,1fr)_380px] grid-rows-[minmax(0,1fr)] overflow-hidden">
           <AgentPanel agents={agents} target={target} onTarget={setTarget} onExample={setDraft} error={agentError} />
-          <Chat messages={messages} busy={busy} draft={draft} onDraft={setDraft} onSend={send} onStop={() => abortRef.current?.abort()} />
+          <Chat messages={messages} busy={busy} draft={draft} onDraft={setDraft} onSend={send} onStop={() => abortRef.current?.abort()}
+            onResume={(r) => send(r.question, undefined, r.target)} />
           <TracePanel entries={trace} me={me} onClear={() => setTrace([])} />
         </div>
       )}

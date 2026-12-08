@@ -84,3 +84,9 @@ variable "tags" {
     data        = "synthetic-only"
   }
 }
+
+variable "state_ttl_days" {
+  description = "How long conversation state (LangGraph checkpoints, A2A tasks) and uploaded protocols are kept."
+  type        = number
+  default     = 7
+}
