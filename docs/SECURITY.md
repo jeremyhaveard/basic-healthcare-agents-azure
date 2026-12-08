@@ -39,6 +39,8 @@ names are given so you can check.
 
 ## Architecture and trust boundaries
 
+Detailed diagrams (permissions matrix, OBO sequence, prompt-injection layers): [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ```
  Internet                │  Azure Container Apps environment (internal ingress except the UI)
                          │

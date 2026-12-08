@@ -27,6 +27,10 @@ The orchestrator and agents are **LangGraph** graphs with every step checkpointe
 context, and an interrupted run resumes where it stopped. See
 [Durable state](docs/SECURITY.md#durable-state-langgraph-checkpoints).
 
+**Diagrams:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has detailed infrastructure, security
+(trust boundaries, permissions, On-Behalf-Of token flow, prompt-injection layers) and agent orchestration
+(end-to-end sequence, LangGraph graphs, checkpoint/resume) diagrams.
+
 > All patient data is synthetic. Nothing in this demo is medical advice.
 
 ## Identity and access (who can see what)
@@ -128,5 +132,5 @@ warm (no cold starts). Set it back to `false` afterwards.
 runtime/   FastAPI + a2a-sdk + LangGraph runtime (app/agents/*, app/orchestrator.py, app/durable/), Synthea loader, tests
 ui/        React 19 + Vite + Tailwind; nginx config that proxies /api with SSE
 infra/     Terraform (azurerm, azuread, azapi) + bootstrap/deploy scripts
-docs/      PLAN.md, SECURITY.md
+docs/      ARCHITECTURE.md (diagrams), PLAN.md, SECURITY.md
 ```
