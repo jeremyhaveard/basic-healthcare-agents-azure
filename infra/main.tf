@@ -26,7 +26,7 @@ resource "azurerm_log_analytics_workspace" "main" {
   resource_group_name = azurerm_resource_group.main.name
   sku                 = "PerGB2018"
   retention_in_days   = 30
-  daily_quota_gb      = 0.1 # hard cap on ingestion cost (~daily_quota_gb      = 0.5 # hard cap on ingestion cost.25/day max)
+  daily_quota_gb      = 0.1 # hard cap on ingestion cost (~$0.25/day max)
   tags                = var.tags
 }
 
@@ -40,7 +40,26 @@ resource "azurerm_application_insights" "main" {
 }
 
 # -------------------------------------------------------------------- identity
-# One user-assigned identity for both apps: pull images, read secrets, call Azure OpenAI.
+# Least privilege: every service has its own user-assigned identity with only the roles it needs.
+#   ui           AcrPull
+#   orchestrator AcrPull, OpenAI User, Content Safety (Cognitive Services User); OBO client for the agents
+#   ehr          AcrPull, OpenAI User; OBO client for the EHR MCP server. NO data access.
+#   trials       AcrPull, OpenAI User, Content Safety
+#   pophealth    AcrPull, OpenAI User, Content Safety, read the census-api-key secret (that secret only)
+#   mcp_ehr      AcrPull, Storage Blob Data Reader on the EHR data container. NO OpenAI.
+locals {
+  services = toset(["orchestrator", "ehr", "trials", "pophealth", "mcp_ehr"])
+}
+
+resource "azurerm_user_assigned_identity" "svc" {
+  for_each            = local.services
+  name                = "id-${local.name}-${replace(each.key, "_", "-")}"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+  tags                = var.tags
+}
+
+# The UI's identity (pulls its image, nothing else).
 resource "azurerm_user_assigned_identity" "apps" {
   name                = "id-${local.name}"
   location            = azurerm_resource_group.main.location
@@ -65,6 +84,14 @@ resource "azurerm_role_assignment" "acr_pull" {
   principal_type       = "ServicePrincipal"
 }
 
+resource "azurerm_role_assignment" "acr_pull_svc" {
+  for_each             = local.services
+  scope                = azurerm_container_registry.main.id
+  role_definition_name = "AcrPull"
+  principal_id         = azurerm_user_assigned_identity.svc[each.key].principal_id
+  principal_type       = "ServicePrincipal"
+}
+
 # ------------------------------------------------------------------- key vault
 resource "azurerm_key_vault" "main" {
   name                       = "kv-${local.name}"
@@ -84,12 +111,6 @@ resource "azurerm_role_assignment" "kv_deployer" {
   principal_id         = data.azurerm_client_config.current.object_id
 }
 
-resource "azurerm_role_assignment" "kv_apps" {
-  scope                = azurerm_key_vault.main.id
-  role_definition_name = "Key Vault Secrets User"
-  principal_id         = azurerm_user_assigned_identity.apps.principal_id
-  principal_type       = "ServicePrincipal"
-}
 
 resource "azurerm_key_vault_secret" "census" {
   count        = var.census_api_key == "" ? 0 : 1
@@ -97,6 +118,15 @@ resource "azurerm_key_vault_secret" "census" {
   value        = var.census_api_key
   key_vault_id = azurerm_key_vault.main.id
   depends_on   = [azurerm_role_assignment.kv_deployer]
+}
+
+# Only the population-health agent can read the Census key, and only that one secret.
+resource "azurerm_role_assignment" "kv_census_pophealth" {
+  count                = var.census_api_key == "" ? 0 : 1
+  scope                = azurerm_key_vault_secret.census[0].resource_versionless_id
+  role_definition_name = "Key Vault Secrets User"
+  principal_id         = azurerm_user_assigned_identity.svc["pophealth"].principal_id
+  principal_type       = "ServicePrincipal"
 }
 
 # ---------------------------------------------------------------- azure openai
@@ -125,10 +155,11 @@ resource "azurerm_cognitive_deployment" "chat" {
   }
 }
 
-resource "azurerm_role_assignment" "openai_apps" {
+resource "azurerm_role_assignment" "openai" {
+  for_each             = toset(["orchestrator", "ehr", "trials", "pophealth"]) # not the MCP server, not the UI
   scope                = azurerm_cognitive_account.openai.id
   role_definition_name = "Cognitive Services OpenAI User"
-  principal_id         = azurerm_user_assigned_identity.apps.principal_id
+  principal_id         = azurerm_user_assigned_identity.svc[each.key].principal_id
   principal_type       = "ServicePrincipal"
 }
 
@@ -137,7 +168,10 @@ resource "time_sleep" "rbac" {
   create_duration = "60s"
   depends_on = [
     azurerm_role_assignment.acr_pull,
-    azurerm_role_assignment.kv_apps,
-    azurerm_role_assignment.openai_apps,
+    azurerm_role_assignment.acr_pull_svc,
+    azurerm_role_assignment.kv_census_pophealth,
+    azurerm_role_assignment.openai,
+    azurerm_role_assignment.content_safety,
+    azurerm_role_assignment.ehr_data_reader,
   ]
 }

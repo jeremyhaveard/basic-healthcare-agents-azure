@@ -22,11 +22,12 @@ interface AgentCall {
 interface Orchestration {
   plan?: Extract<ChatEvent, { type: 'plan' }>
   user?: Extract<ChatEvent, { type: 'auth' }>
+  shield?: Extract<ChatEvent, { type: 'shield' }>
   llm: LlmCallEvent[]
   answered: boolean
 }
 
-const DECISION = /^(🔒|🔎|🛡️)/
+const DECISION = /^(🔒|🔎|🛡️|🧱|🧹)/
 
 /** Folds the raw event stream into one record per A2A call (an agent can be called more than once). */
 function group(entries: TraceEntry[]): { orch: Orchestration; calls: AgentCall[] } {
@@ -36,6 +37,7 @@ function group(entries: TraceEntry[]): { orch: Orchestration; calls: AgentCall[]
   for (const { id, event: e } of entries) {
     if (e.type === 'plan') orch.plan = e
     else if (e.type === 'auth') orch.user = e
+    else if (e.type === 'shield') orch.shield = e
     else if (e.type === 'answer') orch.answered = true
     else if (e.type === 'a2a_request') {
       const call: AgentCall = { id, agent: e.agent, request: e, tools: [], decisions: [], progress: [], llm: [] }
@@ -50,8 +52,8 @@ function group(entries: TraceEntry[]): { orch: Orchestration; calls: AgentCall[]
       else if (e.type === 'agent_result') call.result = e
       else if (e.type === 'error') call.error = e.message
       else if (e.type === 'a2a_event' && e.text) {
-        const tool = e.text.match(/^Calling tool `([^`]+)`/)
-        if (tool) call.tools.push(tool[1])
+        const tool = e.text.match(/^Calling tool `([^`]+)`.*?( via MCP server \S+)?$/)
+        if (tool) call.tools.push(tool[1] + (tool[2] ? ` →${tool[2].replace(' via MCP server', ' MCP')}` : ''))
         else if (DECISION.test(e.text)) call.decisions.push(e.text)
         else call.progress.push(e.text)
       }
@@ -115,7 +117,7 @@ function CallCard({ call, n }: { call: AgentCall; n: number }) {
             : auth ? <span className="text-emerald-700">✓ token valid for {auth.name} · checked {auth.validated}</span>
             : state ? <span className="text-red-700">✗ not validated</span> : 'pending…'}
         </Row>
-        <Row label="Access policy" hint="What this role may see from this agent. Enforced in the agent's tool code, not by the LLM.">
+        <Row label="Access policy" hint="What this role may see from this agent. Enforced in code (for EHR data: by the EHR MCP server), never by the LLM.">
           {auth?.policy ?? '—'}
         </Row>
         <Row label="Question" hint="The text part of the A2A message the orchestrator sent.">
@@ -126,6 +128,7 @@ function CallCard({ call, n }: { call: AgentCall; n: number }) {
         </Row>
         <Row label="Context sent" hint="Structured context passed as an A2A data part (e.g. the patient found by the EHR agent).">
           {r.context_sent ?? <span className="text-slate-400">none</span>}
+          {r.file_sent && <div>📎 {r.file_sent}</div>}
         </Row>
         <Row label="Tools used" hint="Tool calls the agent made (chosen by its LLM, or by rules in mock mode).">
           {call.tools.length ? call.tools.map((t, i) => (
@@ -161,6 +164,11 @@ export function AgentCalls({ entries }: { entries: TraceEntry[] }) {
         <dl className="mt-1 grid grid-cols-[96px_1fr] gap-x-2 gap-y-1 text-[11px]">
           <Row label="Signed-in user" hint="Validated by the runtime before anything else runs.">
             {orch.user ? <>{orch.user.user.name} <span className="text-slate-500">({orch.user.user.roles.join(', ') || 'no role'})</span></> : '—'}
+          </Row>
+          <Row label="Prompt Shields" hint="Azure AI Content Safety scans the question for jailbreak attempts before any agent runs.">
+            {!orch.shield ? '—' : orch.shield.attack ? <span className="text-red-700">✗ {orch.shield.detail}</span>
+              : orch.shield.checked ? <span className="text-emerald-700">✓ {orch.shield.detail}</span>
+              : <span className="text-amber-700">⚠ {orch.shield.detail}</span>}
           </Row>
           <Row label="Routing" hint="Which agents the orchestrator chose and why.">
             {orch.plan ? <>{orch.plan.agents.join(' → ')} <span className="text-slate-500">· {orch.plan.reason}</span></> : '—'}

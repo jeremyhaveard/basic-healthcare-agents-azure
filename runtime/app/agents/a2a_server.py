@@ -25,8 +25,11 @@ from a2a.types import (AgentCapabilities, AgentCard, AgentInterface, AgentProvid
 from a2a.utils.constants import TransportProtocol
 
 from app.agents.base import HealthAgent
+from app import protocols
 from app.auth import AuthError, UserContext, audit, authenticate, current_user
 from app.config import get_settings
+from app.security.sanitize import sanitize_output
+from app.security.schemas import validate_agent_data
 
 log = logging.getLogger(__name__)
 
@@ -96,6 +99,19 @@ class BearerAuthMiddleware:
         return await self.app(scope, receive, send)
 
 
+def _file_parts(message) -> list:
+    """Stores PDF file parts (uploaded protocols forwarded by the orchestrator) in this agent's store."""
+    docs = []
+    for part in message.parts if message else []:
+        if part.raw and part.media_type == "application/pdf":
+            doc_id = MessageToDict(part.metadata).get("doc_id") if part.HasField("metadata") else None
+            try:
+                docs.append(protocols.add_pdf(part.filename or "protocol.pdf", part.raw, doc_id=doc_id))
+            except Exception as exc:  # malformed PDF: ignore the part, the agent reports it can't find it
+                log.warning("bad PDF part: %s", exc)
+    return docs
+
+
 class HealthAgentExecutor(AgentExecutor):
     def __init__(self, agent: HealthAgent) -> None:
         self.agent = agent
@@ -138,14 +154,21 @@ class HealthAgentExecutor(AgentExecutor):
                 new_text_part(f"Authenticated {user.ctx.name} (roles: {', '.join(user.ctx.roles) or 'none'})"),
                 new_data_part({"type": "auth_context", **claims,
                                "policy": self.agent.access_policy(user.ctx),
-                               "validated": "signature (Entra JWKS), issuer, audience, expiry, scope agents.access"
+                               "validated": f"signature (Entra JWKS), issuer, audience (this agent's own app "
+                                            f"registration), expiry, scope {get_settings().required_scope}"
                                if user.ctx.token else "nothing: no token (local development, REQUIRE_AUTH=false)"}),
             ]),
         )
         audit("a2a_task", agent=self.agent.slug, task=task.id)
 
         query = context.get_user_input()
-        data = message_data(context.message)
+        # Data from another agent is untrusted input: only schema-valid, known fields get through.
+        data, problem = validate_agent_data(message_data(context.message))
+        if problem:
+            audit("a2a_data_rejected", agent=self.agent.slug, reason=problem.replace(" ", "_")[:80])
+            await emit(f"🧱 incoming data part: {problem}")
+        for doc in _file_parts(context.message):
+            await emit(f"📎 received protocol document '{doc.filename}' ({doc.pages} pages) as an A2A file part")
         try:
             result = await self.agent.run(query, emit, data, trace)
         except Exception as exc:
@@ -155,7 +178,11 @@ class HealthAgentExecutor(AgentExecutor):
         finally:
             current_user.reset(token)
 
-        parts = [new_text_part(result.text, media_type="text/markdown")]
+        text, removed = sanitize_output(result.text)
+        if removed:
+            audit("output_sanitized", agent=self.agent.slug, removed=removed)
+            await emit(f"🧹 removed {removed} image(s)/link(s) to non-allowlisted hosts from the answer")
+        parts = [new_text_part(text, media_type="text/markdown")]
         if result.data:
             parts.append(new_data_part(json.loads(json.dumps(result.data, default=str))))
         await updater.add_artifact(parts, name=f"{self.agent.slug}-answer", last_chunk=True)

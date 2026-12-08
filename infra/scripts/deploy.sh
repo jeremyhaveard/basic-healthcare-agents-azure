@@ -15,6 +15,10 @@ fi
 ACR="$(terraform output -raw acr_name)"
 
 # 2. Build images in the cloud with ACR Tasks.
+# The EHR database is uploaded to Blob Storage by Terraform (it's no longer baked into the image).
+if [ ! -f "$ROOT/runtime/data/synthea.db" ]; then
+  (cd "$ROOT/runtime" && uv run python scripts/load_synthea.py)
+fi
 az acr build --subscription "$SUB" -r "$ACR" -t "healthcare-runtime:$TAG" "$ROOT/runtime"
 az acr build --subscription "$SUB" -r "$ACR" -t "healthcare-ui:$TAG" "$ROOT/ui"
 

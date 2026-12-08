@@ -43,6 +43,33 @@ class Settings(BaseSettings):
     # Clinician object id -> care-team panel. Clinicians not listed get the default panel.
     clinician_panels: dict[str, str] = {}
     default_care_panel: str = "demo-clinic"
+    # Delegated scope every caller's token must carry for THIS service (its own app registration).
+    required_scope: str = "agents.access"
+
+    # ---- deployment topology ------------------------------------------------
+    # Which part of the system this process runs. Azure runs one container app per role, each with
+    # its own managed identity and Entra audience; "all" runs everything in one process (local/tests).
+    #   all | orchestrator | agent:ehr | agent:trials | agent:pophealth | mcp:ehr
+    service_role: str = "all"
+    # slug -> base URL of each agent's container app (default: a2a_base_url).
+    agent_urls: dict[str, str] = {}
+    # EHR MCP server endpoint used by the EHR agent (default: <a2a_base_url>/mcp/ehr/).
+    mcp_ehr_url: str = ""
+    # On-Behalf-Of: downstream key ("ehr", "trials", "pophealth", "mcp_ehr") -> scope to request,
+    # e.g. "api://<ehr-agent app id>/agents.access". Empty -> forward the caller's token as-is
+    # (single-audience local/test setups). Credentials come from managed identity, never a secret.
+    downstream_scopes: dict[str, str] = {}
+
+    # ---- data ---------------------------------------------------------------
+    # The EHR MCP server downloads the database from here at startup with its managed identity
+    # (only that identity has read access). Empty -> use synthea_db_path directly (local dev).
+    synthea_db_blob_url: str = ""
+
+    # ---- prompt-injection defences ------------------------------------------
+    # Azure AI Content Safety endpoint for Prompt Shields. Empty -> shields off (local dev).
+    content_safety_endpoint: str = ""
+    # Shields fail closed in Azure: if the check itself errors, the content is not used.
+    shields_fail_closed: bool = True
 
     @property
     def effective_llm_provider(self) -> str:

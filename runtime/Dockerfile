@@ -1,4 +1,6 @@
-# Agent runtime: FastAPI + a2a-sdk, Synthea data baked in at build time.
+# Agent runtime image: FastAPI + a2a-sdk + MCP. One image, one role per container app (SERVICE_ROLE).
+# No patient data in the image: the EHR MCP server downloads it from Blob Storage with its managed
+# identity at startup. Locally, docker-compose mounts runtime/data instead.
 FROM python:3.12-slim AS base
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
 COPY --from=ghcr.io/astral-sh/uv:0.12 /uv /usr/local/bin/uv
@@ -6,10 +8,6 @@ WORKDIR /app
 
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
-
-COPY scripts ./scripts
-# Download the synthetic Synthea sample (~9 MB zip) and build data/synthea.db.
-RUN uv run --no-dev python scripts/load_synthea.py
 
 COPY app ./app
 

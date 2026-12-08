@@ -25,9 +25,19 @@ network = pytest.mark.skipif(os.environ.get("RUN_NETWORK_TESTS") != "1", reason=
 
 
 @pytest.fixture
-def http() -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8000",
-                             timeout=60)
+async def http(monkeypatch):
+    """In-process HTTP client for the whole runtime. The app lifespan runs (it starts the MCP
+    session manager) and the EHR agent's MCP client is routed into the same app over HTTP."""
+    import httpx2
+    from asgi_lifespan import LifespanManager
+
+    import app.agents.ehr as ehr_agent
+
+    async with LifespanManager(app):
+        monkeypatch.setattr(ehr_agent, "MCP_TRANSPORT", httpx2.ASGITransport(app=app))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8000",
+                                     timeout=60) as client:
+            yield client
 
 
 @pytest.fixture
@@ -86,8 +96,8 @@ async def test_ehr_costs_mock(orchestrator):
 @needs_db
 async def test_ehr_ambiguous_or_unknown_patient(orchestrator):
     answer = await orchestrator.run("Summarize patient Zzzyx Qqqwerty", _noop, target="ehr")
-    # Unknown names fall back to a cohort search rather than inventing a patient.
-    assert "matching patient" in answer
+    # Name resolution happens in the EHR MCP server; an unknown name is reported, never invented.
+    assert "No patient found for 'Zzzyx Qqqwerty'" in answer
 
 
 async def test_chat_rejects_unknown_target(http):
@@ -173,7 +183,10 @@ async def test_llm_calls_are_traced_through_a2a(orchestrator, monkeypatch):
     assert agent_call["via"].startswith("a2a")  # came back over A2A, not in-process
     assert agent_call["request"]["messages"][1]["content"] == "Summarize patient X"
     assert {t["function"]["name"] for t in agent_call["request"]["tools"]} >= {"find_patients"}
-    assert last["request"]["messages"][-1] == {"role": "tool", "tool_call_id": "call_1", "content": "answer 2"}
+    # Agent output reaches the orchestrator's LLM as spotlighted untrusted data.
+    assert last["request"]["messages"][-1] == {
+        "role": "tool", "tool_call_id": "call_1",
+        "content": '<untrusted_data source="agent:ehr">\nanswer 2\n</untrusted_data>'}
     assert last["usage"]["total_tokens"] == 120
 
 

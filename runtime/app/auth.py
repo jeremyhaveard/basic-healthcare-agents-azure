@@ -1,16 +1,14 @@
 """Identity for the runtime and every A2A agent: Entra ID access tokens (OAuth 2.0 bearer JWTs).
 
-Flow:
-  browser (MSAL) --Bearer token--> /api/* --same token--> A2A agents (/agents/<slug>/)
+Flow (Azure):
+  browser (MSAL) --token aud=UI app--> orchestrator --OBO token aud=agent--> A2A agent
+                                                     EHR agent --OBO token aud=EHR MCP--> EHR MCP server
 
-Every hop validates the token itself (signature via Entra's JWKS, issuer, audience, expiry and the
-``agents.access`` scope), so an agent never trusts a caller just because it's on the internal
-network. The validated identity is held in a context variable for the duration of a request, so
-tools can enforce data access in code. The LLM never supplies or sees the identity as a tool argument.
-
-All three agents share one app registration (one audience), so the orchestrator forwards the user's
-token as-is. Splitting agents into separate app registrations would swap this for the
-On-Behalf-Of flow (one token per downstream audience).
+Every service validates the token itself (signature via Entra's JWKS, issuer, its *own* audience,
+expiry and its required scope), so nothing is trusted just because it's on the internal network. The
+validated identity is held in a context variable for the duration of a request, so code below the LLM
+enforces data access. The LLM never supplies or sees the identity as a tool argument.
+See ``app/obo.py`` for the On-Behalf-Of exchange.
 """
 
 from __future__ import annotations
@@ -28,7 +26,7 @@ from app.config import get_settings
 
 log = logging.getLogger("audit")
 
-REQUIRED_SCOPE = "agents.access"
+REQUIRED_SCOPE = "agents.access"  # default; each service's own scope comes from settings.required_scope
 ROLE_CLINICIAN = "Clinician"
 ROLE_RESEARCHER = "Researcher"
 
@@ -85,8 +83,9 @@ class TokenValidator:
         except jwt.PyJWTError as exc:
             raise AuthError(f"Invalid token: {exc}") from exc
         scopes = tuple((claims.get("scp") or "").split())
-        if REQUIRED_SCOPE not in scopes:
-            raise AuthError(f"Token lacks the '{REQUIRED_SCOPE}' scope")
+        required = get_settings().required_scope
+        if required not in scopes:
+            raise AuthError(f"Token lacks the '{required}' scope")
         return UserContext(
             oid=claims["oid"],
             name=claims.get("name") or claims.get("preferred_username") or claims["oid"],
@@ -124,7 +123,7 @@ async def authenticate(authorization: str | None) -> UserContext:
         raise AuthError("Missing bearer token")
     # Local development only (REQUIRE_AUTH=false): a fixed developer identity with configurable roles.
     return UserContext(oid="local-dev", name="local developer", username="dev@localhost",
-                       roles=tuple(s.dev_user_roles), scopes=(REQUIRED_SCOPE,), authenticated=False)
+                       roles=tuple(s.dev_user_roles), scopes=(s.required_scope,), authenticated=False)
 
 
 def audit(event: str, **fields: Any) -> None:

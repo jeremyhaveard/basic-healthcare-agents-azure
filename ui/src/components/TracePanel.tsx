@@ -37,6 +37,8 @@ function describe(e: ChatEvent): { agent: string; title: string; detail?: string
         title: `🔐 Identity: ${e.user.name}`,
         detail: `roles: ${e.user.roles.join(', ') || 'none'} · ${e.detail}`,
       }
+    case 'shield':
+      return { agent: 'orchestrator', title: e.attack ? '🛡️ Prompt Shields: blocked' : '🛡️ Prompt Shields', detail: e.detail }
     case 'agent_auth':
       return { agent: e.agent, title: `🔐 Agent validated token: ${e.name}`, detail: e.policy }
     case 'llm_call':

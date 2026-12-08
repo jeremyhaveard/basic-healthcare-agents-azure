@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.llm import Trace, get_llm
+from app.security.sanitize import UNTRUSTED_RULE, spotlight
+from app.security.shields import shield
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +71,9 @@ class HealthAgent:
     """
 
     slug: str = ""
+    # Tools that return text from outside the organisation (public APIs, uploaded documents) get every
+    # result scanned by Prompt Shields before the LLM reads it.
+    shield_tool_results: bool = False
     name: str = ""
     description: str = ""
     system_prompt: str = ""
@@ -91,6 +96,10 @@ class HealthAgent:
         """Plain-language description of what this user may see from this agent (shown in the trace)."""
         return "Public data sources: any signed-in user with a valid token; no patient data."
 
+    def tool_route(self, name: str) -> str:
+        """How a tool reaches its data (shown in the trace), e.g. 'via MCP server ehr-mcp'."""
+        return ""
+
     def structured_output(self, results: list[tuple[str, dict[str, Any], Any]]) -> dict[str, Any] | None:
         """Optional machine-readable result, sent as an A2A data part next to the text."""
         return None
@@ -102,7 +111,8 @@ class HealthAgent:
         tool = self.tools.get(name)
         if tool is None:
             return {"error": f"unknown tool {name}"}
-        await emit(f"Calling tool `{name}`({_short(args)})")
+        route = self.tool_route(name)
+        await emit(f"Calling tool `{name}`({_short(args)})" + (f" {route}" if route else ""))
         try:
             result = await tool.fn(**args)
         except PermissionError as exc:  # access policy said no: expected, already audited
@@ -119,6 +129,12 @@ class HealthAgent:
                            f"(not on care-team panel '{result.get('care_team_panel')}')")
             if result.get("deidentified"):
                 await emit(f"🛡️ `{name}`: returned de-identified aggregates only (small cells suppressed)")
+        if self.shield_tool_results and not (isinstance(result, dict) and "error" in result):
+            verdict = await shield(documents=[json.dumps(result, default=str)])
+            if verdict.attack:
+                await emit(f"🛡️ `{name}`: result blocked by Prompt Shields (possible prompt injection)")
+                result = {"error": "Result withheld: the content was flagged as a possible prompt-injection "
+                                   "attack and was not shown to the model.", "blocked_by_shield": True}
         if record is not None:
             record.append((name, args, result))
         return result
@@ -143,11 +159,10 @@ class HealthAgent:
         return await self.mock_answer(query, results)
 
     async def _run_llm(self, llm, query: str, emit: Emit, record: list, data=None, trace=None) -> str:
-        if data:
-            query = (f"{query}\n\nStructured context from other agents (JSON):\n"
-                     f"{json.dumps(data, default=str)}")
+        if data:  # already schema-validated by the A2A executor
+            query = f"{query}\n\nStructured context from another agent:\n{spotlight('a2a data part', data)}"
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self.system_prompt},
+            {"role": "system", "content": f"{self.system_prompt}\n\n{UNTRUSTED_RULE}"},
             {"role": "user", "content": query},
         ]
         schemas = [t.schema() for t in self.tools.values()]
@@ -162,7 +177,8 @@ class HealthAgent:
                     {
                         "role": "tool",
                         "tool_call_id": call.id,
-                        "content": json.dumps(result, default=str)[:MAX_TOOL_RESULT_CHARS],
+                        "content": spotlight(f"tool:{call.name}",
+                                             json.dumps(result, default=str)[:MAX_TOOL_RESULT_CHARS]),
                     }
                 )
         messages.append({"role": "user", "content": "Summarize what you found so far."})

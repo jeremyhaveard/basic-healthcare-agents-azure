@@ -1,7 +1,21 @@
 import { useEffect, useRef, useState } from 'react'
-import Markdown from 'react-markdown'
+import Markdown, { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { AGENT_STYLES, api } from '../api'
+
+/** Defence in depth for model output (the server already sanitizes it): no images, no raw HTML,
+ *  and links only to the public data sources the agents use. Blocks markdown-image / link exfiltration. */
+const SAFE_LINK_HOSTS = new Set(['clinicaltrials.gov', 'www.clinicaltrials.gov', 'data.cdc.gov', 'www.cdc.gov',
+  'cdc.gov', 'api.census.gov', 'www.census.gov', 'censusreporter.org', 'synthea.mitre.org'])
+
+function safeUrl(url: string): string {
+  try {
+    const u = new URL(defaultUrlTransform(url))
+    return u.protocol === 'https:' && SAFE_LINK_HOSTS.has(u.hostname) ? u.toString() : ''
+  } catch {
+    return ''
+  }
+}
 
 export interface ChatMessage {
   id: number
@@ -92,8 +106,11 @@ export function Chat({ messages, busy, draft, onDraft, onSend, onStop }: Props) 
                   {m.error && <p className="text-sm text-red-700">⚠️ {m.error}</p>}
                   {m.text && (
                     <div className="prose prose-sm max-w-none prose-table:text-xs prose-th:bg-slate-50 prose-td:py-1 prose-a:text-indigo-600">
-                      <Markdown remarkPlugins={[remarkGfm]}
-                        components={{ a: (props) => <a {...props} target="_blank" rel="noreferrer" /> }}>
+                      <Markdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={['img']}
+                        urlTransform={safeUrl}
+                        components={{ a: (props) => props.href
+                          ? <a {...props} target="_blank" rel="noreferrer noopener" />
+                          : <span>{props.children}</span> }}>
                         {m.text}
                       </Markdown>
                     </div>

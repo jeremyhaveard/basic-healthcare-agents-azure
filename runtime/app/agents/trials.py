@@ -10,6 +10,7 @@ import httpx
 from app import protocols
 from app.agents.base import HealthAgent, PlannedCall, Skill, Tool, md_table
 from app.config import get_settings
+from app.security.egress import guarded_client
 
 CTGOV = "https://clinicaltrials.gov/api/v2/studies"
 NCT_RE = re.compile(r"\bNCT\d{8}\b", re.I)
@@ -64,6 +65,7 @@ def _summarize_study(s: dict[str, Any], state: str | None = None) -> dict[str, A
 
 
 class ClinicalTrialAgent(HealthAgent):
+    shield_tool_results = True  # public API / uploaded document text is untrusted
     slug = "trials"
     name = "Clinical Trial Protocol Agent"
     description = (
@@ -92,7 +94,7 @@ class ClinicalTrialAgent(HealthAgent):
 
     def __init__(self) -> None:
         super().__init__()
-        self._http = httpx.AsyncClient(timeout=get_settings().http_timeout_seconds)
+        self._http = guarded_client("trials")  # egress allowlist: clinicaltrials.gov only
 
     def build_tools(self) -> list[Tool]:
         return [

@@ -21,3 +21,11 @@ output "openai_endpoint" {
 output "entra_app_client_id" {
   value = azuread_application.ui.client_id
 }
+
+output "service_apps" {
+  value = merge({ orchestrator = azurerm_container_app.runtime.name }, { for k, a in azurerm_container_app.svc : k => a.name })
+}
+
+output "ehr_data_blob" {
+  value = azurerm_storage_blob.synthea.url
+}

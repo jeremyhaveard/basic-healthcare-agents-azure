@@ -116,3 +116,125 @@ resource "azuread_service_principal_delegated_permission_grant" "ui_agents" {
   claim_values                         = ["agents.access"]
   depends_on                           = [azuread_application.ui, azuread_application_identifier_uri.ui]
 }
+
+# ======================================================================
+# One app registration (= one token audience) per downstream service.
+#
+#   browser --token(aud=ui app)--> orchestrator --OBO(aud=ehr agent)--> EHR agent --OBO(aud=ehr-mcp)--> EHR MCP
+#                                               --OBO(aud=trials)-----> trials agent
+#                                               --OBO(aud=pophealth)--> pop-health agent
+#
+# A token is only accepted by the service it was issued for, so a compromised agent can't replay
+# its token against another agent or the data server. OBO keeps the same user and roles at each hop.
+# The OBO clients (orchestrator = ui app, EHR agent) authenticate with their managed identity through a
+# federated identity credential: there are no client secrets.
+# ======================================================================
+locals {
+  api_apps = {
+    ehr       = { name = "EHR agent", scope = "agents.access" }
+    trials    = { name = "Clinical trials agent", scope = "agents.access" }
+    pophealth = { name = "Population health agent", scope = "agents.access" }
+    mcp_ehr   = { name = "EHR MCP server (data)", scope = "ehr.read" }
+  }
+  # Every user needs their role on each downstream app: OBO tokens carry the roles assigned there.
+  api_user_roles = merge([
+    for app in keys(local.api_apps) : {
+      for oid, role in local.user_roles : "${app}/${oid}" => { app = app, oid = oid, role = role }
+    }
+  ]...)
+  fic_issuer = "https://login.microsoftonline.com/${data.azurerm_client_config.current.tenant_id}/v2.0"
+}
+
+resource "random_uuid" "api_scope" {
+  for_each = local.api_apps
+}
+
+resource "azuread_application" "api" {
+  for_each         = local.api_apps
+  display_name     = "Healthcare A2A ${each.value.name} (${local.name})"
+  sign_in_audience = "AzureADMyOrg"
+
+  api {
+    requested_access_token_version = 2
+    oauth2_permission_scope {
+      id                         = random_uuid.api_scope[each.key].result
+      value                      = each.value.scope
+      type                       = "User"
+      enabled                    = true
+      admin_consent_display_name = "Call the ${each.value.name}"
+      admin_consent_description  = "Call the ${each.value.name} as the signed-in user."
+    }
+  }
+
+  dynamic "app_role" {
+    for_each = local.app_roles
+    content {
+      id                   = random_uuid.app_role[app_role.key].result
+      value                = app_role.key
+      display_name         = app_role.key
+      description          = app_role.value
+      allowed_member_types = ["User"]
+      enabled              = true
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [identifier_uris]
+  }
+}
+
+resource "azuread_application_identifier_uri" "api" {
+  for_each       = local.api_apps
+  application_id = azuread_application.api[each.key].id
+  identifier_uri = "api://${azuread_application.api[each.key].client_id}"
+}
+
+resource "azuread_service_principal" "api" {
+  for_each                     = local.api_apps
+  client_id                    = azuread_application.api[each.key].client_id
+  app_role_assignment_required = true
+  tags                         = ["HideApp", "WindowsAzureActiveDirectoryIntegratedApp"]
+}
+
+resource "azuread_app_role_assignment" "api_users" {
+  for_each            = local.api_user_roles
+  app_role_id         = random_uuid.app_role[each.value.role].result
+  principal_object_id = each.value.oid
+  resource_object_id  = azuread_service_principal.api[each.value.app].object_id
+  depends_on          = [azuread_application.api]
+}
+
+# Admin consent for the OBO hops: orchestrator (ui app) -> each agent, EHR agent -> EHR MCP server.
+resource "azuread_service_principal_delegated_permission_grant" "orchestrator_agents" {
+  for_each                             = toset(["ehr", "trials", "pophealth"])
+  service_principal_object_id          = azuread_service_principal.ui.object_id
+  resource_service_principal_object_id = azuread_service_principal.api[each.key].object_id
+  claim_values                         = ["agents.access"]
+  depends_on                           = [azuread_application.api, azuread_application_identifier_uri.api]
+}
+
+resource "azuread_service_principal_delegated_permission_grant" "ehr_agent_mcp" {
+  service_principal_object_id          = azuread_service_principal.api["ehr"].object_id
+  resource_service_principal_object_id = azuread_service_principal.api["mcp_ehr"].object_id
+  claim_values                         = ["ehr.read"]
+  depends_on                           = [azuread_application.api, azuread_application_identifier_uri.api]
+}
+
+# Secretless OBO: the app trusts tokens of one specific managed identity as its client credential.
+resource "azuread_application_federated_identity_credential" "orchestrator" {
+  application_id = azuread_application.ui.id
+  display_name   = "orchestrator-managed-identity"
+  description    = "Orchestrator container app: On-Behalf-Of exchange for the agents"
+  audiences      = ["api://AzureADTokenExchange"]
+  issuer         = local.fic_issuer
+  subject        = azurerm_user_assigned_identity.svc["orchestrator"].principal_id
+}
+
+resource "azuread_application_federated_identity_credential" "ehr_agent" {
+  application_id = azuread_application.api["ehr"].id
+  display_name   = "ehr-agent-managed-identity"
+  description    = "EHR agent container app: On-Behalf-Of exchange for the EHR MCP server"
+  audiences      = ["api://AzureADTokenExchange"]
+  issuer         = local.fic_issuer
+  subject        = azurerm_user_assigned_identity.svc["ehr"].principal_id
+}

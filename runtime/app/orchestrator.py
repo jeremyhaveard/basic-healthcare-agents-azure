@@ -16,6 +16,7 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,12 +25,16 @@ from google.protobuf.json_format import MessageToDict
 
 from a2a.client import ClientCallContext, ClientConfig, ClientFactory
 from a2a.client.card_resolver import parse_agent_card
-from a2a.helpers.proto_helpers import new_data_part, new_text_part
+from a2a.helpers.proto_helpers import new_data_part, new_raw_part, new_text_part
 from a2a.types import AgentCard, Message, Role, SendMessageRequest
 from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
 
 from app.agents.a2a_server import LLM_TRACE_TYPE
+from app import protocols
 from app.auth import current_user
+from app.obo import token_for
+from app.security.sanitize import UNTRUSTED_RULE, spotlight
+from app.security.schemas import validate_agent_data
 from app.config import get_settings
 from app.llm import get_llm
 
@@ -37,6 +42,8 @@ log = logging.getLogger(__name__)
 
 AGENT_SLUGS = ["ehr", "trials", "pophealth"]
 Emit = Callable[[dict[str, Any]], Awaitable[None]]
+# Uploaded protocol document id for the current chat request (sent to the trials agent as a file part).
+current_protocol: ContextVar[str | None] = ContextVar("current_protocol", default=None)
 
 ORCHESTRATOR_PROMPT = """You are the orchestrator of a healthcare multi-agent demo. You do not answer
 from your own knowledge: you delegate to specialist agents (tools) and then synthesize their answers.
@@ -79,11 +86,13 @@ class Orchestrator:
         async with self._lock:
             if len(self._agents) == len(AGENT_SLUGS):
                 return self._agents
-            base = get_settings().a2a_base_url.rstrip("/")
+            s = get_settings()
             factory = ClientFactory(ClientConfig(streaming=True, httpx_client=self._http))
             for slug in AGENT_SLUGS:
                 if slug in self._agents:
                     continue
+                # Each agent is its own container app in Azure; locally they share one process.
+                base = s.agent_urls.get(slug, s.a2a_base_url).rstrip("/")
                 url = f"{base}/agents/{slug}{AGENT_CARD_WELL_KNOWN_PATH}"
                 resp = await self._http.get(url)
                 resp.raise_for_status()
@@ -100,20 +109,31 @@ class Orchestrator:
         parts = [new_text_part(text)]
         if data:
             parts.append(new_data_part(json.loads(json.dumps(data, default=str))))
+        doc = protocols.get(current_protocol.get() or "") if slug == "trials" else None
+        if doc is not None:
+            # The trials agent runs in its own container: send the uploaded PDF as an A2A file part.
+            file_part = new_raw_part(doc.content, media_type="application/pdf", filename=doc.filename)
+            file_part.metadata.update({"doc_id": doc.id})
+            parts.append(file_part)
         message = Message(role=Role.ROLE_USER, message_id=uuid.uuid4().hex, parts=parts,
                           context_id=context_id or "")
         request = SendMessageRequest(message=message)
-        # Forward the signed-in user's Entra token: the agent validates it and enforces access itself.
+        # A token for THIS agent's audience (On-Behalf-Of in Azure): the agent validates it itself.
         user = current_user.get()
-        headers = {"Authorization": f"Bearer {user.token}"} if user and user.token else {}
+        token, how = await token_for(user, slug)
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
         started = time.perf_counter()
+        payload = MessageToDict(request)
+        for p in payload.get("message", {}).get("parts", []):
+            if "raw" in p:  # don't stream the whole PDF into the trace
+                p["raw"] = f"<{len(doc.content) if doc else 0:,} bytes of application/pdf>"
         await emit({"type": "a2a_request", "agent": slug, "agent_name": agent.card.name,
-                    "method": "SendStreamingMessage", "payload": MessageToDict(request),
+                    "method": "SendStreamingMessage", "payload": payload,
+                    "file_sent": f"{doc.filename} ({doc.pages} pages, A2A file part)" if doc else None,
                     "url": agent.card.supported_interfaces[0].url,
                     "question": text,
                     "context_sent": _describe_context(data),
-                    "auth": "Authorization: Bearer <Entra access token, forwarded>" if headers
-                            else "none (local dev identity)",
+                    "auth": f"Authorization: Bearer <{how}>" if headers else "none (local dev identity)",
                     "as_user": {"name": user.name, "roles": list(user.roles)} if user else None})
 
         result = AgentCallResult(slug=slug)
@@ -179,6 +199,16 @@ class Orchestrator:
                 out.append(r)
         return out
 
+    @staticmethod
+    async def _safe_context(data: dict[str, Any] | None, emit: Emit) -> dict[str, Any] | None:
+        """Only schema-valid patient context is passed on to other agents (cross-agent injection guard)."""
+        if not data or data.get("type") != "patient_context":
+            return None
+        safe, problem = validate_agent_data(data)
+        if problem:
+            await emit({"type": "error", "agent": "ehr", "message": f"Not forwarded: {problem}"})
+        return safe
+
     async def _run_mock(self, query: str, emit: Emit) -> str:
         q = query.lower()
         wants = {
@@ -199,7 +229,7 @@ class Orchestrator:
         if wants["ehr"]:
             ehr = (await self._fan_out([("ehr", query)], None, emit))[0]
             results.append(ehr)
-            context = ehr.data if ehr.data and ehr.data.get("type") == "patient_context" else None
+            context = await self._safe_context(ehr.data, emit)
         others = [(s, query) for s in ("trials", "pophealth") if wants[s]]
         if others:
             results += await self._fan_out(others, context, emit)
@@ -221,7 +251,7 @@ class Orchestrator:
                 "parameters": {"type": "object", "properties": {"question": {"type": "string"}},
                                "required": ["question"]}}})
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": ORCHESTRATOR_PROMPT},
+            {"role": "system", "content": f"{ORCHESTRATOR_PROMPT}\n\n{UNTRUSTED_RULE}"},
             {"role": "user", "content": query},
         ]
         async def trace(event: dict[str, Any]) -> None:
@@ -243,8 +273,9 @@ class Orchestrator:
                 patient_context, emit)
             for (tc, _slug), res in zip(calls, results):
                 if res.data and res.data.get("type") == "patient_context":
-                    patient_context = res.data
-                messages.append({"role": "tool", "tool_call_id": tc.id, "content": res.text[:12000]})
+                    patient_context = await self._safe_context(res.data, emit)
+                messages.append({"role": "tool", "tool_call_id": tc.id,
+                                 "content": spotlight(f"agent:{res.slug}", res.text[:12000])})
         reply = await llm.chat(messages, trace=trace, step="summarize")
         return reply.content or ""
 

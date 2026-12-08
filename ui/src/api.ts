@@ -79,6 +79,7 @@ export type ChatEvent =
       url?: string
       question?: string
       context_sent?: string | null
+      file_sent?: string | null
     }
   | (Me & { type: 'agent_auth'; agent: string; task_id: string; policy: string; validated: string })
   | { type: 'a2a_event'; agent: string; kind: string; state?: string; text?: string; payload: unknown }
@@ -88,6 +89,7 @@ export type ChatEvent =
     }
   | LlmCallEvent
   | { type: 'auth'; user: Me; detail: string }
+  | { type: 'shield'; checked: boolean; attack: boolean; detail: string }
   | { type: 'answer'; text: string }
   | { type: 'error'; message: string; agent?: string }
   | { type: 'done' }

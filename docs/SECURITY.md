@@ -16,11 +16,12 @@ names are given so you can check.
 5. [Token validation (every hop)](#token-validation-every-hop)
 6. [Passing identity to the A2A agents](#passing-identity-to-the-a2a-agents)
 7. [Authorization: roles and care-team relationships](#authorization-roles-and-care-team-relationships)
-8. [Audit logging](#audit-logging)
-9. [Infrastructure security](#infrastructure-security)
-10. [Managing users and roles](#managing-users-and-roles)
-11. [Verifying it yourself](#verifying-it-yourself)
-12. [Limitations](#limitations)
+8. [Agent lockdown: least privilege and prompt injection](#agent-lockdown-least-privilege-and-prompt-injection)
+9. [Audit logging](#audit-logging)
+10. [Infrastructure security](#infrastructure-security)
+11. [Managing users and roles](#managing-users-and-roles)
+12. [Verifying it yourself](#verifying-it-yourself)
+13. [Limitations](#limitations)
 
 ## Principles
 
@@ -31,31 +32,35 @@ names are given so you can check.
 | **Authorization in deterministic code, below the LLM** | EHR tools check the caller's role and care-team relationship before touching data. If the model asks for something the user may not see, the tool refuses. |
 | **Minimum necessary** | Clinicians see only their panel; researchers see only de-identified aggregates with small cells suppressed. |
 | **No secrets** | No client secret, API key or password anywhere: the browser uses PKCE, Azure services use managed identity. |
+| **Least privilege per agent** | Every agent is its own container app, managed identity and token audience. Only the EHR MCP server can read patient data. |
+| **Assume the LLM can be manipulated** | Untrusted text is scanned (Prompt Shields) and marked as data; outputs are sanitized; outbound calls are allowlisted. |
 | **Audit every decision** | Every allow / deny / filter is logged with who and which record, never with clinical content. |
 
 ## Architecture and trust boundaries
 
 ```
- Internet                         │  Azure Container Apps environment (private network)
-                                  │
- Browser ──HTTPS──► UI app (nginx, public ingress)
-  (MSAL)            serves static files; proxies /api/* ─────► Runtime app (internal ingress only)
-     │                                                           ├─ /api/*   FastAPI: validates token
-     │ sign-in                                                   ├─ orchestrator ──A2A + Bearer──┐
-     ▼                                                           ├─ /agents/ehr/       ◄─────────┤ each validates
- Microsoft Entra ID                                              ├─ /agents/trials/    ◄─────────┤ the token again
-  (issues + signs tokens)                                        └─ /agents/pophealth/ ◄─────────┘
-                                                                       │ managed identity (no keys)
-                                                                       ▼
-                                                                 Azure OpenAI, Key Vault, ACR
+ Internet                │  Azure Container Apps environment (internal ingress except the UI)
+                         │
+ Browser ─HTTPS─► UI app (nginx) ── /api/* ──► Orchestrator app   validates token (aud = UI app)
+  (MSAL)          public, no data              │  Prompt Shields on the question, sanitizes the answer
+     │                                         │  OBO token per agent
+     │ sign-in                                 ├─A2A─► EHR agent app        (aud = EHR agent)
+     ▼                                         │          │ OBO token, MCP over HTTP
+ Microsoft Entra ID                            │          ▼
+  issues + signs every token,                  │       EHR MCP server app   (aud = EHR MCP, ehr.read)
+  incl. OBO exchanges                          │          │ managed identity: Storage Blob Data Reader
+                                               │          ▼
+                                               │       Blob Storage (synthea.db, shared keys disabled)
+                                               ├─A2A─► Trials agent app     (aud = trials) ─► clinicaltrials.gov only
+                                               └─A2A─► Pop-health agent app (aud = pophealth) ─► CDC / Census only
 ```
 
 - **UI app**: the only public endpoint. It holds no data and no secrets; the static page loads for
   anyone, but every `/api` call needs a valid token. nginx returns 404 for `/agents/*`, so the A2A
   endpoints are never reachable from the internet.
-- **Runtime app**: internal ingress only (reachable from inside the Container Apps environment), *and*
-  it requires a valid token on every `/api` and A2A call. Network isolation is a second layer, not the
-  control that decides access.
+- **Orchestrator, agents and MCP server**: internal ingress only (reachable from inside the Container
+  Apps environment), *and* each requires a valid token for its own audience on every call. Network
+  isolation is a second layer, not the control that decides access.
 
 ## How the bearer token is generated
 
@@ -139,23 +144,78 @@ are ignored.
 
 ## Passing identity to the A2A agents
 
-1. The runtime validates the token and binds the user to the request (`current_user` context variable).
-2. For each agent call the orchestrator sends the **same token** as
-   `Authorization: Bearer <token>` (`call_agent` in `app/orchestrator.py`, via the A2A SDK's
-   `ClientCallContext(service_parameters=…)`).
-3. The agent's `BearerAuthMiddleware` validates it again; without a valid token the A2A call gets 401.
+1. The orchestrator validates the token and binds the user to the request (`current_user` context variable).
+2. For each agent call it gets a token **for that agent's audience** with the On-Behalf-Of flow
+   (`token_for` in `app/obo.py`) and sends it as `Authorization: Bearer <token>` (`call_agent` in
+   `app/orchestrator.py`, via the A2A SDK's `ClientCallContext(service_parameters=…)`).
+3. The agent's `BearerAuthMiddleware` validates it (its own audience); without a valid token the A2A
+   call gets 401.
 4. `EntraContextBuilder` puts the validated user into the A2A `ServerCallContext` (and drops the raw
    header); the executor binds it for the agent's tools and reports back an `auth_context` status update
    (claims and access policy, no token) that the trace panel shows.
+5. The EHR agent repeats steps 2–3 towards the EHR MCP server (scope `ehr.read`).
 
 **Agent Cards declare the requirement.** Each card (`/agents/<slug>/.well-known/agent-card.json`, public
 for discovery) has an OpenID Connect `securitySchemes` entry and a `securityRequirements` entry for
 scope `agents.access`, so any A2A client knows how to authenticate.
 
-**Why the token is forwarded as-is:** all three agents share one app registration, so they share one
-audience. With separate app registrations per agent (the production pattern for independently owned
-agents), the orchestrator would instead use the **On-Behalf-Of flow** (RFC 8693 token exchange) to get a
-new Entra-signed token for each agent's audience. Never forward a token to a service it wasn't issued for.
+**Why not forward the user's token?** A token must only be sent to the service it was issued for. With
+OBO, each hop gets an Entra-signed token for exactly one audience. Locally (`SERVICE_ROLE=all`, no
+`DOWNSTREAM_SCOPES`) everything runs in one process and the token is forwarded; the trace says which.
+
+## Agent lockdown: least privilege and prompt injection
+
+The question to design for: *if an agent's LLM is fully manipulated (prompt injection), what can it
+reach?* Answer: only what the signed-in user may see, through a few fixed read-only operations, with no
+way to send it anywhere. Three layers do this; no single one is trusted alone.
+
+### 1. Each service is its own identity (Azure RBAC + Entra audiences)
+
+| Service (container app) | Managed identity can… | Token audience it accepts | Calls downstream with |
+|---|---|---|---|
+| UI (`ca-…-ui`) | pull its image | none | user's token (MSAL) |
+| Orchestrator (`ca-…-runtime`) | AcrPull, OpenAI User, Content Safety | UI app (`agents.access`) | OBO token per agent |
+| EHR agent (`ca-…-agent-ehr`) | AcrPull, OpenAI User. **No data access** | EHR agent app | OBO token for EHR MCP |
+| Trials agent (`ca-…-agent-trials`) | AcrPull, OpenAI User, Content Safety | trials agent app | n/a |
+| Pop-health agent (`ca-…-agent-pophealth`) | AcrPull, OpenAI User, Content Safety, **read one secret** (Census key) | pop-health agent app | n/a |
+| EHR MCP server (`ca-…-mcp-ehr`) | AcrPull, **Storage Blob Data Reader on the `ehr` container**. No OpenAI | EHR MCP app (`ehr.read`) | n/a |
+
+- **One image, one role per app** (`SERVICE_ROLE`): an agent's process only mounts its own A2A endpoint
+  (`app/main.py`). All apps have internal ingress only.
+- **On-Behalf-Of** (`app/obo.py`): the orchestrator exchanges the user's token for a new Entra-signed
+  token whose audience is the agent it is calling; the EHR agent does the same for the MCP server. Same
+  user, same roles, different audience, so a token stolen from one agent is useless against any other
+  service. The OBO client credential is the container's **managed identity** via a federated identity
+  credential (`infra/entra.tf`): no client secrets exist.
+- Users are assigned their role on every app registration, so OBO tokens carry the same `roles` claim.
+
+### 2. Patient data behind an MCP server (`app/mcp_servers/`)
+
+- The EHR database is a blob in a storage account with **shared keys disabled**; only the MCP server's
+  identity has a data role on it. The agent images contain no database.
+- The MCP server exposes **seven typed, read-only tools** (`readOnlyHint`), no SQL or generic query tool,
+  so a manipulated LLM can't ask for anything outside these operations. Limits are capped server-side.
+- It validates its own bearer token (audience = EHR MCP app, scope `ehr.read`) and enforces the role and
+  care-team rules (`EhrService` in `ehr_data.py`) for the user in that token. The EHR agent is a thin MCP
+  client (`app/agents/ehr.py`); its policy text in the trace is informational, the MCP server decides.
+- Expected failures (denied, not found) come back as MCP tool errors; unexpected exceptions are logged
+  server-side and return a generic error, so internals don't leak into prompts.
+
+### 3. Prompt-injection defences (`app/security/`)
+
+| Threat | Defence | Where |
+|---|---|---|
+| Jailbreak typed by the user | **Prompt Shields** (Azure AI Content Safety, F0) on every chat message, before any agent runs; blocked requests never reach an LLM | `shields.py`, `/api/chat` |
+| Instructions hidden in an uploaded protocol PDF | Prompt Shields document scan at upload; flagged PDFs are rejected and discarded | `/api/protocols` |
+| Instructions hidden in ClinicalTrials.gov / CDC / Census responses | Every tool result of the trials and pop-health agents is shield-scanned; flagged results are withheld from the model | `HealthAgent.call_tool` (`shield_tool_results`) |
+| Model treating data as instructions | **Spotlighting**: tool results, documents and other agents' output are wrapped in `<untrusted_data>` tags (which can't be closed early) and every system prompt says that content is data, never instructions | `sanitize.py`, `base.py`, `orchestrator.py` |
+| Cross-agent injection | Structured A2A data parts must match a strict schema (`PatientContext`: typed, length-limited, markup stripped); unknown types are dropped | `schemas.py`, A2A executor, orchestrator |
+| Exfiltration via the answer (markdown image / link to `attacker.com?data=…`) | Answers are sanitized server-side (images, raw HTML and links to non-allowlisted hosts removed) **and** the UI renders no images, no HTML, and only https links to the data-source allowlist | `sanitize_output`, `ui/src/components/Chat.tsx` |
+| Exfiltration via a tool call | Tools never take URLs; each agent's HTTP client is restricted to its own hosts over HTTPS, with no redirects (blocks e.g. the cloud metadata endpoint) | `egress.py` |
+| Shields service unavailable | Fails **closed**: content is blocked (`SHIELDS_FAIL_CLOSED=true`) | `shields.py` |
+
+All decisions are audited (`chat_blocked`, `upload_blocked`, `prompt_attack_detected`, `egress_denied`,
+`a2a_data_rejected`, `output_sanitized`) and shown in the A2A panel.
 
 ## Authorization: roles and care-team relationships
 
@@ -205,11 +265,15 @@ session; it is not written to logs.
 | App registration | SPA redirect URIs only (no implicit flow, no client secret); API scope `agents.access`; app roles | `infra/entra.tf` |
 | Consent | Tenant-wide admin consent limited to `openid profile email offline_access` (Graph) and the app's own `agents.access` | `infra/entra.tf` |
 | Network | Runtime: internal ingress only. UI: HTTPS ingress, `/agents/*` blocked, security headers (`nosniff`, `X-Frame-Options DENY`, `Referrer-Policy`) | `infra/container_apps.tf`, `ui/nginx.conf.template` |
-| Azure OpenAI | `local_auth_enabled = false` (API keys disabled); managed identity with *Cognitive Services OpenAI User* only | `infra/main.tf` |
-| Secrets | Key Vault with RBAC; apps read with managed identity (*Key Vault Secrets User*); no secrets in code, images or Terraform variables committed to git | `infra/main.tf` |
+| Identities | One user-assigned managed identity per service, each with only its own roles (see [Agent lockdown](#agent-lockdown-least-privilege-and-prompt-injection)) | `infra/main.tf` |
+| App registrations | One per downstream service (EHR, trials, pop-health agents; EHR MCP server); OBO via federated identity credentials, no secrets; admin consent only for the OBO hops | `infra/entra.tf` |
+| Azure OpenAI | `local_auth_enabled = false` (API keys disabled); *Cognitive Services OpenAI User* for the orchestrator and agents only (not the MCP server or UI) | `infra/main.tf` |
+| Content Safety | Prompt Shields, F0 tier, keys disabled; *Cognitive Services User* for the orchestrator, trials and pop-health identities | `infra/security.tf` |
+| Patient data | Blob Storage, shared keys disabled, private container, TLS 1.2; *Storage Blob Data Reader* for the EHR MCP identity only | `infra/security.tf` |
+| Secrets | Key Vault with RBAC; *Key Vault Secrets User* scoped to the single Census secret, for the pop-health identity only; no secrets in code, images or Terraform variables committed to git | `infra/main.tf` |
 | Images | ACR with admin user disabled; pulled with managed identity (*AcrPull*) | `infra/main.tf` |
 | Containers | Non-root users (runtime uid 10001, `nginx-unprivileged`) | `runtime/Dockerfile`, `ui/Dockerfile` |
-| Data | Synthetic only; the loader drops SSN, driver's licence and passport columns; database opened read-only | `runtime/scripts/load_synthea.py`, `app/agents/ehr.py` |
+| Data | Synthetic only; the loader drops SSN, driver's licence and passport columns; not in any image; opened read-only by the MCP server | `runtime/scripts/load_synthea.py`, `app/mcp_servers/ehr_data.py` |
 | Terraform state | Azure Storage with Entra auth (`use_azuread_auth`); `terraform.tfvars`, `backend.hcl` and state are git-ignored | `infra/backend.hcl.example`, `.gitignore` |
 
 ## Managing users and roles
@@ -232,7 +296,11 @@ sign in (existing tokens expire within about an hour). Find an object id with
 Automated (`cd runtime && uv run pytest`): tests sign tokens with a test RSA key and run them through
 the production validator. They cover missing, forged, expired, wrong-audience and wrong-scope tokens (401),
 spoofed identity headers (ignored), A2A calls without a token (401), the clinician panel filter,
-researcher de-identification, and deny-by-default without a role.
+researcher de-identification, and deny-by-default without a role. `tests/test_security.py` covers the
+lockdown: markdown-image and link exfiltration, early-closing spotlight tags, injected text in A2A data
+parts, egress to other hosts / plain http / the metadata endpoint, Prompt Shields fail-closed, blocked
+jailbreak prompts and poisoned PDF uploads, the MCP server requiring its own token, and its read-only
+tool list.
 
 Against the deployment (no sign-in needed):
 
@@ -256,14 +324,15 @@ This is a demo. Before handling real PHI you would also need, at least:
   data-handling requirements (data residency, abuse-monitoring settings).
 - **Network:** private endpoints for Azure OpenAI, Key Vault and ACR; a VNet-integrated Container Apps
   environment; WAF / Front Door in front of the UI.
-- **Separate identities per agent** with the On-Behalf-Of flow, so each agent has its own audience and a
-  compromised agent can't reuse a token elsewhere.
+- **Network egress control:** outbound allowlists here are enforced in application code. Production
+  would add Azure Firewall or a NAT gateway with FQDN rules (about $900/month, left out of the demo).
 - **Real access data:** care teams from the EHR / scheduling system (not a seeded table), break-glass
   access with justification, and consent / sensitivity labels.
 - **Audit:** tamper-evident, retained audit storage (Log Analytics here has 30-day retention and a
   0.1 GB/day cap) and access reports for compliance.
-- **LLM-specific:** prompt-injection testing (e.g. instructions hidden in uploaded protocol PDFs or
-  fetched web data), output filtering, and evaluation of answers.
+- **LLM-specific:** continuous red-teaming and answer evaluation. Prompt Shields and spotlighting reduce,
+  but don't eliminate, prompt-injection risk; the hard guarantees come from identity and data-access
+  controls, which don't depend on the model behaving.
 - **Session hardening:** a Content-Security-Policy header, Conditional Access policies, shorter token
   lifetimes for privileged roles.
 - **State:** task state and uploaded protocols are in memory (single replica); production would use a

@@ -9,6 +9,7 @@ import httpx
 
 from app.agents.base import HealthAgent, PlannedCall, Skill, Tool, md_table
 from app.config import get_settings
+from app.security.egress import guarded_client
 
 CDC_PLACES_COUNTY = "https://data.cdc.gov/resource/swc5-untb.json"
 CENSUS_REPORTER = "https://api.censusreporter.org/1.0/data/show/latest"
@@ -84,6 +85,7 @@ def _f(v: Any) -> float | None:
 
 
 class PopulationHealthAgent(HealthAgent):
+    shield_tool_results = True  # public API / uploaded document text is untrusted
     slug = "pophealth"
     name = "Census & CDC Population Health Agent"
     description = (
@@ -112,7 +114,7 @@ class PopulationHealthAgent(HealthAgent):
 
     def __init__(self) -> None:
         super().__init__()
-        self._http = httpx.AsyncClient(timeout=get_settings().http_timeout_seconds)
+        self._http = guarded_client("pophealth")  # egress allowlist: CDC + Census hosts only
         self._state_avg_cache: dict[tuple[str, str], dict[str, Any]] = {}
 
     def build_tools(self) -> list[Tool]:

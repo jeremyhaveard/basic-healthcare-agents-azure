@@ -1,97 +1,72 @@
-"""EHR & Claims agent: patient records and claims from the Synthea synthetic dataset (SQLite, read-only)."""
+"""EHR & Claims agent: answers patient and claims questions via the EHR MCP server.
+
+This agent has **no database access** (no file, no credentials, no Azure RBAC on the data). Its tools
+are thin proxies to the EHR MCP server, called with an On-Behalf-Of token for the MCP server's own
+audience. The MCP server enforces the user's role and care-team panel, so even a manipulated LLM can
+only get what the signed-in user is allowed to see, through a fixed set of read-only operations.
+"""
 
 from __future__ import annotations
 
-import asyncio
+import json
 import re
-import sqlite3
-from collections import Counter
-from dataclasses import dataclass
-from datetime import date
 from typing import Any
 
 from app.agents.base import HealthAgent, PlannedCall, Skill, Tool, md_table
-from app.auth import ROLE_CLINICIAN, ROLE_RESEARCHER, audit, require_user
+from app.auth import current_user
 from app.config import get_settings
+from app.mcp_servers.ehr_data import _money, access_policy_text
+from app.obo import token_for
 
-KEY_LABS = {
-    "4548-4": "HbA1c",
-    "2339-0": "Glucose",
-    "39156-5": "BMI",
-    "8480-6": "Systolic BP",
-    "8462-4": "Diastolic BP",
-    "2093-3": "Total cholesterol",
-    "33914-3": "eGFR",
-}
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 COST_WORDS = ("cost", "claim", "spend", "paid", "billing", "bill", "utilization", "payer", "insurance")
-# Synthea social-history "findings" are noise for clinical summaries.
-NON_CLINICAL = ("(finding)", "(situation)", "(person)")
+NAME_STOP = {"What", "Which", "How", "Find", "Show", "Compare", "Summarize", "The", "County", "Massachusetts",
+             "Patient", "Patients", "List", "Get", "Give", "Tell", "Who", "Where", "When", "Type"}
+
+# Tests replace this with an in-process ASGI transport (httpx2) so the MCP hop is still real HTTP.
+MCP_TRANSPORT = None
 
 
-def clean_name(value: str | None) -> str:
-    """Synthea appends digits to names (e.g. 'Ashton21'); strip them for display."""
-    return re.sub(r"\d+", "", value or "").strip()
+def mcp_url() -> str:
+    s = get_settings()
+    return s.mcp_ehr_url or f"{s.a2a_base_url.rstrip('/')}/mcp/ehr/"
 
 
-def age_of(birthdate: str | None, deathdate: str | None = None) -> int | None:
-    if not birthdate:
-        return None
-    b = date.fromisoformat(birthdate[:10])
-    end = date.fromisoformat(deathdate[:10]) if deathdate else date.today()
-    return end.year - b.year - ((end.month, end.day) < (b.month, b.day))
+async def call_mcp(tool: str, args: dict[str, Any]) -> tuple[Any, str]:
+    """Calls one EHR MCP tool as the current user. Returns (result, how the call was authorized)."""
+    import httpx2
+    from mcp import Client
+    from mcp.client.streamable_http import streamable_http_client
+
+    token, how = await token_for(current_user.get(), "mcp_ehr")
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    kwargs: dict[str, Any] = {"headers": headers, "timeout": get_settings().http_timeout_seconds}
+    if MCP_TRANSPORT is not None:
+        kwargs["transport"] = MCP_TRANSPORT
+    async with httpx2.AsyncClient(**kwargs) as http:
+        async with Client(streamable_http_client(mcp_url(), http_client=http)) as client:
+            result = await client.call_tool(tool, args)
+    text = "".join(getattr(c, "text", "") for c in result.content or [])
+    if result.is_error:
+        if "Access denied" in text or "Unauthenticated" in text:
+            raise PermissionError(_clean_error(text))
+        raise ValueError(_clean_error(text))
+    if result.structured_content is not None:
+        data = result.structured_content
+        return (data["result"] if set(data) == {"result"} else data), how
+    return (json.loads(text) if text else None), how
 
 
-def _money(v: Any) -> float:
-    try:
-        return round(float(v or 0), 2)
-    except (TypeError, ValueError):
-        return 0.0
+def _clean_error(text: str) -> str:
+    # MCP wraps tool exceptions as "Error executing tool x: <message>"
+    return re.sub(r"^Error executing tool \w+: ", "", text).strip()
 
 
-SMALL_CELL = 5  # suppress aggregate counts below this (standard de-identification practice)
-
-
-@dataclass(frozen=True)
-class Access:
-    """What the current user may see. Derived from the validated token, never from the prompt."""
-
-    role: str  # "clinician" | "researcher"
-    panel: str | None = None
-    patient_ids: frozenset[str] = frozenset()
-
-
-def _band(age: int | None) -> str:
-    if age is None:
-        return "unknown"
-    lo = min(age // 10 * 10, 80)
-    return "80+" if lo == 80 else f"{lo}-{lo + 9}"
-
-
-def _suppress(counter: Counter) -> dict[str, Any]:
-    return {k: (v if v >= SMALL_CELL else f"<{SMALL_CELL}") for k, v in counter.most_common()}
-
-
-class EhrDb:
-    """Read-only SQLite access. Calls run in a worker thread to keep the event loop free."""
-
-    def __init__(self) -> None:
-        self.path = get_settings().synthea_db_path
-
-    def _query(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
-        if not self.path.exists():
-            raise RuntimeError(
-                f"Synthea database not found at {self.path}. Run scripts/load_synthea.py first."
-            )
-        con = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)
-        con.row_factory = sqlite3.Row
-        try:
-            return [dict(r) for r in con.execute(sql, params).fetchall()]
-        finally:
-            con.close()
-
-    async def query(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._query, sql, params)
+def _name_in(text: str) -> str | None:
+    for a, b in re.findall(r"\b([A-Z][a-z]+)\s+([A-Z][a-z]+)\b", text):
+        if a not in NAME_STOP and b not in NAME_STOP:
+            return f"{a} {b}"
+    return None
 
 
 class EhrClaimsAgent(HealthAgent):
@@ -127,10 +102,6 @@ class EhrClaimsAgent(HealthAgent):
               ["cohort", "search"]),
     ]
 
-    def __init__(self) -> None:
-        self.db = EhrDb()
-        super().__init__()
-
     # ------------------------------------------------------------------ tools
     def build_tools(self) -> list[Tool]:
         pid = {"type": "string", "description": "Patient id (UUID) or patient name"}
@@ -142,236 +113,42 @@ class EhrClaimsAgent(HealthAgent):
                      "condition": {"type": "string", "description": "e.g. 'diabetes', 'hypertension'"},
                      "county": {"type": "string", "description": "e.g. 'Suffolk' or a 5-digit FIPS"},
                      "limit": {"type": "integer", "default": 10}}},
-                 self.find_patients),
+                 self._proxy('find_patients')),
             Tool("get_patient_summary",
                  "Demographics (incl. county + FIPS), active conditions, active medications, "
                  "recent encounters, latest key labs and current payer.",
                  {"type": "object", "properties": {"patient": pid}, "required": ["patient"]},
-                 self.get_patient_summary),
+                 self._proxy('get_patient_summary')),
             Tool("list_conditions", "All conditions for a patient.",
                  {"type": "object", "properties": {"patient": pid,
                      "active_only": {"type": "boolean", "default": False}}, "required": ["patient"]},
-                 self.list_conditions),
+                 self._proxy('list_conditions')),
             Tool("list_medications", "Medications for a patient.",
                  {"type": "object", "properties": {"patient": pid,
                      "active_only": {"type": "boolean", "default": True}}, "required": ["patient"]},
-                 self.list_medications),
+                 self._proxy('list_medications')),
             Tool("get_claims", "Most recent claims with cost, payer paid and patient responsibility.",
                  {"type": "object", "properties": {"patient": pid,
                      "limit": {"type": "integer", "default": 15}}, "required": ["patient"]},
-                 self.get_claims),
+                 self._proxy('get_claims')),
             Tool("summarize_costs", "Cost of care by year and encounter class, plus medication spend.",
                  {"type": "object", "properties": {"patient": pid,
                      "years": {"type": "integer", "default": 5}}, "required": ["patient"]},
-                 self.summarize_costs),
+                 self._proxy('summarize_costs')),
         ]
 
-    # ----------------------------------------------------------- access control
-    async def _access(self) -> Access:
-        """Policy decision point for the EHR: roles from the token + care-team relationships."""
-        user = require_user()
-        s = get_settings()
-        if user.has_role(ROLE_CLINICIAN):
-            panel = s.clinician_panels.get(user.oid, s.default_care_panel)
-            rows = await self.db.query("SELECT patient_id FROM care_team WHERE panel = ?", (panel,))
-            return Access("clinician", panel, frozenset(r["patient_id"] for r in rows))
-        if user.has_role(ROLE_RESEARCHER):
-            return Access("researcher")
-        audit("ehr_denied", reason="no_ehr_role")
-        raise PermissionError("Access denied: your account has no EHR role (Clinician or Researcher).")
+    def _proxy(self, tool: str):
+        async def call(**args: Any) -> Any:
+            result, _how = await call_mcp(tool, args)
+            return result
+        return call
 
-    async def _resolve(self, patient: str, tool: str = "") -> dict[str, Any]:
-        """Resolve a UUID or name to exactly one patient the current user may open."""
-        access = await self._access()
-        if access.role == "researcher":
-            audit("ehr_denied", tool=tool, reason="researcher_record_level")
-            raise PermissionError("Access denied: the Researcher role may not open individual patient "
-                                  "records. Ask for de-identified cohort statistics instead.")
-        if UUID_RE.fullmatch(patient.strip()):
-            rows = await self.db.query("SELECT * FROM patients WHERE id = ?", (patient.strip(),))
-        else:
-            rows = await self._match_name(patient)
-        # Only patients on the clinician's panel exist for them (don't confirm others exist).
-        allowed = [r for r in rows if r["id"] in access.patient_ids]
-        if rows and not allowed:
-            audit("ehr_denied", tool=tool, reason="not_on_panel", panel=access.panel)
-        rows = allowed
-        if not rows:
-            raise ValueError(f"No patient found for '{patient}' on your care-team panel")
-        if len(rows) > 1:
-            names = ", ".join(f"{clean_name(r['first'])} {clean_name(r['last'])} ({r['id']})" for r in rows[:5])
-            raise ValueError(f"'{patient}' matches several patients: {names}")
-        audit("ehr_access", tool=tool, patient=rows[0]["id"], decision="allow", panel=access.panel)
-        return rows[0]
-
-    async def _match_name(self, text: str) -> list[dict[str, Any]]:
-        all_patients = await self.db.query("SELECT * FROM patients")
-        words = {w.lower() for w in re.findall(r"[A-Za-z]{3,}", text)}
-        scored = []
-        for p in all_patients:
-            first, last = clean_name(p["first"]).lower(), clean_name(p["last"]).lower()
-            score = (first in words) + (last in words)
-            if score:
-                scored.append((score, p))
-        if not scored:
-            return []
-        best = max(s for s, _ in scored)
-        return [p for s, p in scored if s == best]
-
-    @staticmethod
-    def _patient_header(p: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "patient_id": p["id"],
-            "name": f"{clean_name(p['first'])} {clean_name(p['last'])}",
-            "gender": p["gender"],
-            "age": age_of(p["birthdate"], p["deathdate"]),
-            "deceased": bool(p["deathdate"]),
-            "race": p["race"],
-            "ethnicity": p["ethnicity"],
-            "city": p["city"],
-            "county": p["county"],
-            "state": p["state"],
-            "fips": p["fips"],
-            "income": p["income"],
-        }
-
-    async def find_patients(self, name: str = "", condition: str = "", county: str = "",
-                            limit: int = 10) -> dict[str, Any]:
-        access = await self._access()
-        if access.role == "researcher" and name:
-            audit("ehr_denied", tool="find_patients", reason="researcher_name_search")
-            raise PermissionError("Access denied: the Researcher role may not search patients by name.")
-        rows = await self._match_name(name) if name else await self.db.query("SELECT * FROM patients")
-        if condition:
-            ids = {r["patient_id"] for r in await self.db.query(
-                "SELECT DISTINCT patient_id FROM conditions WHERE description LIKE ? AND stop IS NULL",
-                (f"%{condition}%",))}
-            rows = [r for r in rows if r["id"] in ids]
-        if county:
-            c = county.lower().replace("county", "").strip()
-            rows = [r for r in rows if r["fips"] == c or c in (r["county"] or "").lower()]
-        rows = [r for r in rows if not r["deathdate"]] or rows
-        if access.role == "researcher":
-            audit("ehr_aggregate", tool="find_patients", cohort=len(rows))
-            return self._deidentified(rows, condition, county)
-        visible = [r for r in rows if r["id"] in access.patient_ids]
-        audit("ehr_access", tool="find_patients", decision="filter", panel=access.panel,
-              shown=len(visible), withheld=len(rows) - len(visible))
-        return {"count": len(visible), "care_team_panel": access.panel,
-                "withheld_not_on_panel": len(rows) - len(visible),
-                "patients": [self._patient_header(r) for r in visible[:limit]]}
-
-    def _deidentified(self, rows: list[dict[str, Any]], condition: str, county: str) -> dict[str, Any]:
-        """Aggregate cohort statistics with no identifiers and small cells suppressed."""
-        ages = [age_of(r["birthdate"], r["deathdate"]) for r in rows]
-        return {
-            "deidentified": True,
-            "cohort": {"condition": condition or "any", "county": county or "any"},
-            "count": len(rows) if len(rows) >= SMALL_CELL else f"<{SMALL_CELL}",
-            "by_gender": _suppress(Counter(r["gender"] for r in rows)),
-            "by_age_band": _suppress(Counter(_band(a) for a in ages)),
-            "by_county": _suppress(Counter(r["county"] for r in rows)),
-            "note": f"De-identified: no names, ids or dates; counts under {SMALL_CELL} suppressed.",
-        }
-
-    async def get_patient_summary(self, patient: str) -> dict[str, Any]:
-        p = await self._resolve(patient, "get_patient_summary")
-        pid = p["id"]
-        conditions, meds, encounters, payer = await asyncio.gather(
-            self.db.query("SELECT start, description, code FROM conditions WHERE patient_id=? "
-                          "AND stop IS NULL ORDER BY start", (pid,)),
-            self.db.query("SELECT start, description, reason FROM medications WHERE patient_id=? "
-                          "AND stop IS NULL ORDER BY start", (pid,)),
-            self.db.query("SELECT start, encounter_class, description, reason FROM encounters "
-                          "WHERE patient_id=? ORDER BY start DESC LIMIT 5", (pid,)),
-            self.db.query("SELECT py.name FROM encounters e JOIN payers py ON py.id=e.payer_id "
-                          "WHERE e.patient_id=? ORDER BY e.start DESC LIMIT 1", (pid,)),
-        )
-        labs = {}
-        for code, label in KEY_LABS.items():
-            r = await self.db.query("SELECT date, value, units FROM observations WHERE patient_id=? "
-                                    "AND code=? ORDER BY date DESC LIMIT 1", (pid, code))
-            if r:
-                labs[label] = {"value": r[0]["value"], "units": r[0]["units"], "date": r[0]["date"][:10]}
-        return {
-            **self._patient_header(p),
-            "current_payer": payer[0]["name"] if payer else None,
-            "active_conditions": [c for c in conditions
-                                  if not c["description"].endswith(NON_CLINICAL)],
-            "active_medications": meds,
-            "recent_encounters": encounters,
-            "latest_labs": labs,
-        }
-
-    async def list_conditions(self, patient: str, active_only: bool = False) -> dict[str, Any]:
-        p = await self._resolve(patient, "list_conditions")
-        sql = "SELECT start, stop, code, description FROM conditions WHERE patient_id=?"
-        if active_only:
-            sql += " AND stop IS NULL"
-        return {"patient": self._patient_header(p)["name"],
-                "conditions": await self.db.query(sql + " ORDER BY start", (p["id"],))}
-
-    async def list_medications(self, patient: str, active_only: bool = True) -> dict[str, Any]:
-        p = await self._resolve(patient, "list_medications")
-        sql = "SELECT start, stop, description, reason, total_cost FROM medications WHERE patient_id=?"
-        if active_only:
-            sql += " AND stop IS NULL"
-        return {"patient": self._patient_header(p)["name"],
-                "medications": await self.db.query(sql + " ORDER BY start DESC LIMIT 50", (p["id"],))}
-
-    async def get_claims(self, patient: str, limit: int = 15) -> dict[str, Any]:
-        p = await self._resolve(patient, "get_claims")
-        rows = await self.db.query(
-            "SELECT c.id AS claim_id, substr(c.service_date,1,10) AS service_date, "
-            "e.encounter_class, e.description, py.name AS payer, e.total_claim_cost, "
-            "e.payer_coverage, c.status_primary "
-            "FROM claims c JOIN encounters e ON e.id = c.encounter_id "
-            "LEFT JOIN payers py ON py.id = e.payer_id "
-            # One encounter can produce several claims (visit, meds); costs live on the encounter.
-            "WHERE c.patient_id=? GROUP BY c.encounter_id ORDER BY c.service_date DESC LIMIT ?",
-            (p["id"], limit))
-        for r in rows:
-            r["total_claim_cost"] = _money(r["total_claim_cost"])
-            r["payer_coverage"] = _money(r["payer_coverage"])
-            r["patient_responsibility"] = round(r["total_claim_cost"] - r["payer_coverage"], 2)
-        return {"patient": self._patient_header(p)["name"], "claims": rows}
-
-    async def summarize_costs(self, patient: str, years: int = 5) -> dict[str, Any]:
-        p = await self._resolve(patient, "summarize_costs")
-        since = f"{date.today().year - years + 1}-01-01"
-        by_year = await self.db.query(
-            "SELECT substr(start,1,4) AS year, COUNT(*) AS encounters, "
-            "ROUND(SUM(total_claim_cost),2) AS total_cost, ROUND(SUM(payer_coverage),2) AS payer_paid "
-            "FROM encounters WHERE patient_id=? AND start>=? GROUP BY 1 ORDER BY 1", (p["id"], since))
-        by_class = await self.db.query(
-            "SELECT encounter_class, COUNT(*) AS encounters, ROUND(SUM(total_claim_cost),2) AS total_cost "
-            "FROM encounters WHERE patient_id=? AND start>=? GROUP BY 1 ORDER BY 3 DESC", (p["id"], since))
-        meds = await self.db.query(
-            "SELECT ROUND(SUM(total_cost),2) AS total, ROUND(SUM(payer_coverage),2) AS covered "
-            "FROM medications WHERE patient_id=? AND start>=?", (p["id"], since))
-        for r in by_year:
-            r["patient_paid"] = round(_money(r["total_cost"]) - _money(r["payer_paid"]), 2)
-        total = sum(_money(r["total_cost"]) for r in by_year)
-        return {
-            "patient": self._patient_header(p)["name"],
-            "period": f"{since[:4]}-{date.today().year}",
-            "total_encounter_cost": round(total, 2),
-            "by_year": by_year,
-            "by_encounter_class": by_class,
-            "medication_spend": meds[0] if meds else {},
-        }
+    def tool_route(self, name: str) -> str:
+        return "via MCP server ehr-mcp"
 
     def access_policy(self, user) -> str:
-        if user.has_role(ROLE_CLINICIAN):
-            panel = get_settings().clinician_panels.get(user.oid, get_settings().default_care_panel)
-            return (f"Clinician: full records, but only for patients on care-team panel '{panel}'. "
-                    "Other patients are treated as not found; searches report how many were withheld.")
-        if user.has_role(ROLE_RESEARCHER):
-            return ("Researcher: no patient-level records or name searches. Cohort questions return "
-                    f"de-identified aggregates; counts under {SMALL_CELL} are suppressed.")
-        return "No EHR role in token: every EHR tool is denied."
+        return access_policy_text(user) + " Enforced by the EHR MCP server; this agent has no data access."
 
-    # ------------------------------------------------------- structured output
     def structured_output(self, results):
         for name, _args, result in reversed(results):
             if name == "get_patient_summary" and isinstance(result, dict) and "fips" in result:
@@ -393,13 +170,7 @@ class EhrClaimsAgent(HealthAgent):
     async def mock_plan(self, query: str, data: dict[str, Any] | None = None) -> list[PlannedCall]:
         q = query.lower()
         m = UUID_RE.search(query)
-        patient = m.group(0) if m else None
-        if not patient:
-            matches = await self._match_name(query)
-            if len(matches) == 1:
-                patient = matches[0]["id"]
-            elif matches:
-                return [PlannedCall("find_patients", {"name": query})]
+        patient = m.group(0) if m else _name_in(query)
         if not patient:
             condition = next((c for c in ("diabetes", "hypertension", "asthma", "obesity", "copd",
                                           "heart failure", "kidney") if c in q), "")
