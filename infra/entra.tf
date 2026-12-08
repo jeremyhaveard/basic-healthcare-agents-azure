@@ -49,3 +49,15 @@ resource "azuread_app_role_assignment" "users" {
   principal_object_id = each.value
   resource_object_id  = azuread_service_principal.ui.object_id
 }
+
+# Admin consent (tenant-wide) for the sign-in scopes only, so assigned users who are not admins
+# don't hit "Need admin approval". No access beyond each user's own basic profile.
+data "azuread_service_principal" "graph" {
+  client_id = local.graph_app_id
+}
+
+resource "azuread_service_principal_delegated_permission_grant" "ui_signin" {
+  service_principal_object_id          = azuread_service_principal.ui.object_id
+  resource_service_principal_object_id = data.azuread_service_principal.graph.object_id
+  claim_values                         = ["openid", "profile", "email"] # exactly what Easy Auth requests at sign-in
+}
