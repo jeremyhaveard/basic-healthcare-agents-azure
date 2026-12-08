@@ -101,6 +101,11 @@ class HealthAgent:
         await emit(f"Calling tool `{name}`({_short(args)})")
         try:
             result = await tool.fn(**args)
+        except PermissionError as exc:  # access policy said no: expected, already audited
+            await emit(f"🔒 `{name}` denied by access policy")
+            result = {"error": str(exc), "access_denied": True}
+        except ValueError as exc:  # e.g. patient not found
+            result = {"error": str(exc)}
         except Exception as exc:  # tools hit external APIs; report, don't crash
             log.exception("tool %s failed", name)
             result = {"error": f"{type(exc).__name__}: {exc}"}

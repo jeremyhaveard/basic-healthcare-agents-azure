@@ -95,9 +95,10 @@ async def test_chat_rejects_unknown_target(http):
     assert r.status_code == 400
 
 
-async def test_identity_from_easy_auth_header(http):
-    r = await http.get("/api/me", headers={"X-MS-CLIENT-PRINCIPAL-NAME": "demo.user@contoso.com"})
-    assert r.json() == {"name": "demo.user@contoso.com", "id": None, "authenticated": True}
+async def test_local_dev_identity_when_auth_not_required(http):
+    r = await http.get("/api/me")
+    assert r.status_code == 200
+    assert r.json()["authenticated"] is False and r.json()["roles"] == ["Clinician"]
 
 
 async def test_upload_rejects_non_pdf(http):
@@ -174,3 +175,122 @@ async def test_llm_calls_are_traced_through_a2a(orchestrator, monkeypatch):
     assert {t["function"]["name"] for t in agent_call["request"]["tools"]} >= {"find_patients"}
     assert last["request"]["messages"][-1] == {"role": "tool", "tool_call_id": "call_1", "content": "answer 2"}
     assert last["usage"]["total_tokens"] == 120
+
+
+# ------------------------------------------------------------------------ Entra ID auth
+TENANT, CLIENT = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"
+
+
+@pytest.fixture
+def entra(monkeypatch):
+    """Entra-style RS256 tokens signed by a test key; validation code is the production code."""
+    import time
+
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from app import auth
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    settings = get_settings()
+    monkeypatch.setattr(settings, "entra_tenant_id", TENANT)
+    monkeypatch.setattr(settings, "entra_client_id", CLIENT)
+    monkeypatch.setattr(settings, "require_auth", True)
+    validator = auth.TokenValidator(TENANT, CLIENT)
+    validator._jwks = type("Jwks", (), {"get_signing_key_from_jwt": lambda self, t: type(
+        "K", (), {"key": key.public_key()})()})()
+    monkeypatch.setattr(auth, "_validator", validator)
+
+    def token(roles=("Clinician",), oid="33333333-0000-0000-0000-000000000001", scp="agents.access",
+              aud=CLIENT, exp_in=3600, signer=key, **extra):
+        now = int(time.time())
+        claims = {"iss": f"https://login.microsoftonline.com/{TENANT}/v2.0", "aud": aud, "oid": oid,
+                  "name": "Test User", "preferred_username": "test@contoso.com", "roles": list(roles),
+                  "scp": scp, "iat": now, "nbf": now, "exp": now + exp_in, **extra}
+        return jwt.encode(claims, signer, algorithm="RS256")
+
+    return token
+
+
+def _bearer(t):
+    return {"Authorization": f"Bearer {t}"}
+
+
+async def test_api_requires_valid_token(http, entra):
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    assert (await http.get("/api/me")).status_code == 401
+    # Easy Auth-style headers are ignored now: identity only comes from a validated token.
+    assert (await http.get("/api/me", headers={"X-MS-CLIENT-PRINCIPAL-NAME": "x@y.com"})).status_code == 401
+    other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    for bad in (entra(aud="api://someone-else"), entra(exp_in=-600), entra(scp="User.Read"),
+                entra(signer=other_key), "not-a-jwt"):
+        assert (await http.get("/api/me", headers=_bearer(bad))).status_code == 401
+    r = await http.get("/api/me", headers=_bearer(entra(roles=["Researcher"])))
+    assert r.status_code == 200
+    assert r.json()["roles"] == ["Researcher"] and "token" not in r.json()
+
+
+async def test_auth_config_is_public(http, entra):
+    r = await http.get("/api/auth-config")
+    assert r.json() == {"enabled": True, "tenant_id": TENANT, "client_id": CLIENT,
+                        "scopes": [f"api://{CLIENT}/agents.access"]}
+
+
+async def test_a2a_agent_requires_token_but_card_is_public(http, entra):
+    card = (await http.get("/agents/ehr/.well-known/agent-card.json")).json()
+    assert "entra" in card["securitySchemes"]
+    assert card["securityRequirements"][0]["schemes"]["entra"]["list"] == ["agents.access"]
+    rpc = {"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {}}
+    r = await http.post("/agents/ehr/", json=rpc, headers={"A2A-Version": "1.0"})
+    assert r.status_code == 401
+
+
+async def _as_user(orchestrator, token_str, slug, text):
+    from app.auth import authenticate, current_user
+
+    user = await authenticate(f"Bearer {token_str}")
+    reset = current_user.set(user)
+    events = []
+
+    async def emit(e):
+        events.append(e)
+
+    try:
+        return await orchestrator.call_agent(slug, text, None, emit), events
+    finally:
+        current_user.reset(reset)
+
+
+@needs_db
+async def test_clinician_sees_only_care_team_panel(orchestrator, entra):
+    import sqlite3
+
+    tok = entra(roles=["Clinician"])
+    res, events = await _as_user(orchestrator, tok, "ehr", "Summarize patient Ashton Crist")
+    assert res.state == "completed" and res.data["type"] == "patient_context"
+    assert any("Authenticated Test User" in (e.get("text") or "") for e in events)  # agent saw the token
+
+    con = sqlite3.connect(get_settings().synthea_db_path)
+    off_panel = con.execute("SELECT id FROM patients WHERE id NOT IN (SELECT patient_id FROM care_team) "
+                            "AND deathdate IS NULL LIMIT 1").fetchone()[0]
+    res, _ = await _as_user(orchestrator, tok, "ehr", f"Summarize patient {off_panel}")
+    assert res.data is None and "care-team panel" in res.text
+
+    res, _ = await _as_user(orchestrator, tok, "ehr", "Find patients with diabetes")
+    assert "not on your panel were withheld" in res.text
+
+
+@needs_db
+async def test_researcher_gets_only_deidentified_aggregates(orchestrator, entra):
+    tok = entra(roles=["Researcher"])
+    res, _ = await _as_user(orchestrator, tok, "ehr", "Summarize patient Ashton Crist")
+    assert res.data is None and "Researcher role may not open individual patient records" in res.text
+    res, _ = await _as_user(orchestrator, tok, "ehr", "Find patients with diabetes in Worcester County")
+    assert "De-identified cohort" in res.text and "Crist" not in res.text
+
+
+@needs_db
+async def test_user_without_role_is_denied(orchestrator, entra):
+    res, _ = await _as_user(orchestrator, entra(roles=[]), "ehr", "Find patients with diabetes")
+    assert "no EHR role" in res.text

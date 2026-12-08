@@ -1,5 +1,5 @@
 # Local dev with containers: docker compose up --build  ->  http://localhost:8080
-# (No Easy Auth locally: the runtime treats you as "local developer".)
+# (No sign-in locally: the runtime treats you as "local developer" with DEV_USER_ROLES, default Clinician.)
 services:
   runtime:
     build: ./runtime

@@ -4,7 +4,7 @@ terraform {
   required_providers {
     azurerm = { source = "hashicorp/azurerm", version = "~> 4.20" }
     azuread = { source = "hashicorp/azuread", version = "~> 3.1" }
-    azapi   = { source = "Azure/azapi", version = "~> 2.2" }
+    azapi   = { source = "Azure/azapi", version = "~> 2.2" } # no resources left; kept so state can clean up old Easy Auth config
     random  = { source = "hashicorp/random", version = "~> 3.6" }
     time    = { source = "hashicorp/time", version = "~> 0.12" }
   }
@@ -31,4 +31,5 @@ provider "azurerm" {
 }
 
 provider "azuread" {}
+
 provider "azapi" {}

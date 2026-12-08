@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { AGENT_STYLES, api, LOGIN_URL, LOGOUT_URL, type AgentInfo, type ChatEvent, type Health, type Me } from './api'
+import { AGENT_STYLES, api, type AgentInfo, type ChatEvent, type Health, type Me } from './api'
+import { initAuth, login, logout } from './auth'
 import { AgentPanel } from './components/AgentPanel'
 import { Chat, type ChatMessage } from './components/Chat'
 import { TracePanel, type TraceEntry } from './components/TracePanel'
@@ -21,12 +22,16 @@ export default function App() {
 
   useEffect(() => {
     api.health().then(setHealth).catch(() => setHealth(null))
-    api.me()
+    initAuth()
+      .then(({ enabled, account }) => (enabled && !account ? null : api.me()))
       .then((user) => {
         setMe(user)
         if (user) api.agents().then(setAgents).catch((e) => setAgentError(`Could not load agents: ${e.message}`))
       })
-      .catch(() => setMe(null))
+      .catch((e) => {
+        console.error('sign-in failed', e)
+        setMe(null)
+      })
   }, [])
 
   function patchAssistant(id: number, fn: (m: ChatMessage) => ChatMessage) {
@@ -90,16 +95,22 @@ export default function App() {
           </span>
         )}
         <div className="ml-auto flex items-center gap-3 text-sm">
-          {me && <span className="text-slate-600">👤 {me.name}</span>}
+          {me && <span className="text-slate-600" title={me.username}>👤 {me.name}</span>}
+          {me && (
+            <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] text-indigo-700"
+              title="Entra ID app role from your access token; it decides what the EHR agent may show you">
+              {me.roles.length ? me.roles.join(', ') : 'no role'}
+            </span>
+          )}
           {me?.authenticated && (
-            <a href={LOGOUT_URL} className="rounded-md border border-slate-300 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50">
+            <button onClick={() => logout()} className="rounded-md border border-slate-300 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50">
               Log off
-            </a>
+            </button>
           )}
           {me === null && (
-            <a href={LOGIN_URL} className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700">
+            <button onClick={() => login()} className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700">
               Log in
-            </a>
+            </button>
           )}
         </div>
       </header>
@@ -127,10 +138,13 @@ function SignedOut() {
         <p className="mt-2 text-sm text-slate-600">
           This demo uses your organization&apos;s Microsoft Entra ID account. Only users assigned to the app can sign in.
         </p>
-        <a href={LOGIN_URL}
+        <button onClick={() => login()}
           className="mt-6 inline-flex items-center justify-center gap-2 rounded-md bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">
           Sign in with Microsoft
-        </a>
+        </button>
+        <p className="mt-4 text-xs text-slate-500">
+          Clinicians see patients on their care-team panel. Researchers see de-identified statistics only.
+        </p>
       </div>
     </main>
   )

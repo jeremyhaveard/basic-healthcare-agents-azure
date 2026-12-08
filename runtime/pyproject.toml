@@ -11,6 +11,7 @@ dependencies = [
     "httpx>=0.29.0",
     "openai>=3.66.0",
     "pydantic-settings>=2.16.4",
+    "pyjwt[crypto]>=2.10",
     "pypdf>=7.3.0",
     "python-multipart>=0.0.34",
     "uvicorn[standard]>=0.56.0",

@@ -7,17 +7,25 @@ import logging
 
 from fastapi import FastAPI
 from google.protobuf.json_format import MessageToDict
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from a2a.helpers.proto_helpers import new_data_part, new_task_from_user_message, new_text_part
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events.event_queue_v2 import EventQueue
 from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.auth.user import User as A2AUser
+from a2a.server.context import ServerCallContext
 from a2a.server.routes import add_a2a_routes_to_fastapi, create_agent_card_routes, create_jsonrpc_routes
+from a2a.server.routes.common import DefaultServerCallContextBuilder
 from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
-from a2a.types import AgentCapabilities, AgentCard, AgentInterface, AgentProvider, AgentSkill, TaskState
+from a2a.types import (AgentCapabilities, AgentCard, AgentInterface, AgentProvider, AgentSkill,
+                       OpenIdConnectSecurityScheme, SecurityRequirement,
+                       SecurityScheme, StringList, TaskState)
 from a2a.utils.constants import TransportProtocol
 
 from app.agents.base import HealthAgent
+from app.auth import AuthError, UserContext, audit, authenticate, current_user
 from app.config import get_settings
 
 log = logging.getLogger(__name__)
@@ -34,6 +42,58 @@ def message_data(message) -> dict | None:
             if isinstance(value, dict):
                 merged.update(value)
     return merged or None
+
+
+# ------------------------------------------------------------------ auth
+class EntraUser(A2AUser):
+    """Adapts our validated UserContext to the A2A SDK's User interface."""
+
+    def __init__(self, ctx: UserContext) -> None:
+        self.ctx = ctx
+
+    @property
+    def is_authenticated(self) -> bool:
+        return self.ctx.authenticated
+
+    @property
+    def user_name(self) -> str:
+        return self.ctx.name
+
+
+class EntraContextBuilder(DefaultServerCallContextBuilder):
+    """Puts the identity validated by ``BearerAuthMiddleware`` into the A2A ServerCallContext."""
+
+    def build(self, request: Request) -> ServerCallContext:
+        context = super().build(request)
+        # Keep headers (the SDK reads A2A-Version etc.) but drop the raw bearer token.
+        context.state.get("headers", {}).pop("authorization", None)
+        ctx = request.scope.get("entra_user")
+        if ctx is not None:
+            context.user = EntraUser(ctx)
+        return context
+
+
+class BearerAuthMiddleware:
+    """ASGI middleware for an agent sub-app: every A2A call needs a valid Entra bearer token.
+
+    The Agent Card stays public (discovery); it declares the security scheme callers must use.
+    """
+
+    def __init__(self, app, slug: str) -> None:
+        self.app, self.slug = app, slug
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"].endswith("/.well-known/agent-card.json"):
+            return await self.app(scope, receive, send)
+        auth = next((v.decode() for k, v in scope["headers"] if k == b"authorization"), None)
+        try:
+            scope["entra_user"] = await authenticate(auth)
+        except AuthError as exc:
+            audit("a2a_denied", agent=self.slug, reason=str(exc).replace(" ", "_")[:80])
+            response = JSONResponse({"error": "unauthorized", "detail": str(exc)}, status_code=401,
+                                    headers={"WWW-Authenticate": 'Bearer realm="a2a"'})
+            return await response(scope, receive, send)
+        return await self.app(scope, receive, send)
 
 
 class HealthAgentExecutor(AgentExecutor):
@@ -65,6 +125,22 @@ class HealthAgentExecutor(AgentExecutor):
                 ]),
             )
 
+        user = context.call_context.user if context.call_context else None
+        if not isinstance(user, EntraUser):
+            await updater.failed(updater.new_agent_message([new_text_part("Unauthenticated request")]))
+            return
+        # Identity for the tools of this run: enforced in code, never passed through the LLM.
+        token = current_user.set(user.ctx)
+        claims = user.ctx.public_claims()
+        await updater.update_status(
+            TaskState.TASK_STATE_WORKING,
+            message=updater.new_agent_message([
+                new_text_part(f"Authenticated {user.ctx.name} (roles: {', '.join(user.ctx.roles) or 'none'})"),
+                new_data_part({"type": "auth_context", **claims}),
+            ]),
+        )
+        audit("a2a_task", agent=self.agent.slug, task=task.id)
+
         query = context.get_user_input()
         data = message_data(context.message)
         try:
@@ -73,6 +149,8 @@ class HealthAgentExecutor(AgentExecutor):
             log.exception("%s failed", self.agent.slug)
             await updater.failed(updater.new_agent_message([new_text_part(f"Agent error: {exc}")]))
             return
+        finally:
+            current_user.reset(token)
 
         parts = [new_text_part(result.text, media_type="text/markdown")]
         if result.data:
@@ -101,6 +179,9 @@ def build_agent_card(agent: HealthAgent) -> AgentCard:
             )
         ],
         capabilities=AgentCapabilities(streaming=True, push_notifications=False),
+        # Callers must send an Entra ID access token (Authorization: Bearer) with the agents.access scope.
+        security_schemes=_security_schemes(),
+        security_requirements=[SecurityRequirement(schemes={"entra": StringList(list=["agents.access"])})],
         default_input_modes=["text/plain", "application/json"],
         default_output_modes=["text/markdown", "application/json"],
         skills=[
@@ -108,6 +189,15 @@ def build_agent_card(agent: HealthAgent) -> AgentCard:
             for s in agent.skills
         ],
     )
+
+
+def _security_schemes() -> dict[str, SecurityScheme]:
+    tenant = get_settings().entra_tenant_id or "<tenant-id>"
+    return {"entra": SecurityScheme(open_id_connect_security_scheme=OpenIdConnectSecurityScheme(
+        description="Microsoft Entra ID. Send 'Authorization: Bearer <access token>' for this app's "
+                    "agents.access scope; the token's roles claim drives data access.",
+        open_id_connect_url=f"https://login.microsoftonline.com/{tenant}/v2.0/.well-known/openid-configuration",
+    ))}
 
 
 def build_agent_app(agent: HealthAgent) -> tuple[FastAPI, AgentCard]:
@@ -122,6 +212,7 @@ def build_agent_app(agent: HealthAgent) -> tuple[FastAPI, AgentCard]:
     add_a2a_routes_to_fastapi(
         sub,
         agent_card_routes=create_agent_card_routes(card),
-        jsonrpc_routes=create_jsonrpc_routes(handler, rpc_url="/"),
+        jsonrpc_routes=create_jsonrpc_routes(handler, rpc_url="/", context_builder=EntraContextBuilder()),
     )
+    sub.add_middleware(BearerAuthMiddleware, slug=agent.slug)
     return sub, card

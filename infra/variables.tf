@@ -60,10 +60,20 @@ variable "census_api_key" {
   sensitive   = true
 }
 
-variable "demo_user_object_ids" {
-  description = "Entra object ids of users allowed to sign in (the deployer is always added)."
-  type        = list(string)
-  default     = []
+variable "demo_users" {
+  description = "Entra object id => app role (Clinician or Researcher) for users allowed to sign in."
+  type        = map(string)
+  default     = {}
+  validation {
+    condition     = alltrue([for r in values(var.demo_users) : contains(["Clinician", "Researcher"], r)])
+    error_message = "Roles must be Clinician or Researcher."
+  }
+}
+
+variable "deployer_role" {
+  description = "App role for the account running Terraform (always allowed to sign in)."
+  type        = string
+  default     = "Researcher"
 }
 
 variable "tags" {

@@ -1,10 +1,9 @@
 # Container Apps: consumption-only environment, scale-to-zero by default.
 
 locals {
-  min_replicas   = var.demo_mode ? 1 : 0
-  runtime_image  = "${azurerm_container_registry.main.login_server}/healthcare-runtime:${var.image_tag}"
-  ui_image       = "${azurerm_container_registry.main.login_server}/healthcare-ui:${var.image_tag}"
-  easy_auth_name = "microsoft-provider-authentication-secret"
+  min_replicas  = var.demo_mode ? 1 : 0
+  runtime_image = "${azurerm_container_registry.main.login_server}/healthcare-runtime:${var.image_tag}"
+  ui_image      = "${azurerm_container_registry.main.login_server}/healthcare-ui:${var.image_tag}"
 }
 
 resource "azurerm_container_app_environment" "main" {
@@ -88,8 +87,16 @@ resource "azurerm_container_app" "runtime" {
         value = "azure_openai"
       }
       env {
-        name  = "REQUIRE_AUTH"
+        name  = "REQUIRE_AUTH" # every /api and A2A call needs a valid Entra access token
         value = "true"
+      }
+      env {
+        name  = "ENTRA_TENANT_ID"
+        value = data.azurerm_client_config.current.tenant_id
+      }
+      env {
+        name  = "ENTRA_CLIENT_ID" # token audience
+        value = azuread_application.ui.client_id
       }
       env {
         name  = "A2A_BASE_URL"
@@ -137,12 +144,6 @@ resource "azurerm_container_app" "ui" {
     identity = azurerm_user_assigned_identity.apps.id
   }
 
-  secret {
-    name                = local.easy_auth_name
-    key_vault_secret_id = azurerm_key_vault_secret.easy_auth.versionless_id
-    identity            = azurerm_user_assigned_identity.apps.id
-  }
-
   ingress {
     external_enabled = true
     target_port      = 8080
@@ -172,44 +173,4 @@ resource "azurerm_container_app" "ui" {
   }
 
   depends_on = [time_sleep.rbac]
-}
-
-# Built-in authentication (Easy Auth) with Entra ID: every request to the UI requires sign-in.
-resource "azapi_resource" "ui_auth" {
-  type      = "Microsoft.App/containerApps/authConfigs@2024-03-01"
-  name      = "current"
-  parent_id = azurerm_container_app.ui.id
-
-  body = {
-    properties = {
-      platform = { enabled = true }
-      globalValidation = {
-        # The static UI loads anonymously so it can show its own "Log in" page; Entra ID is the only
-        # provider. Every /api route still requires sign-in: the runtime (REQUIRE_AUTH=true) rejects
-        # requests that don't carry the identity headers Easy Auth injects after login.
-        unauthenticatedClientAction = "AllowAnonymous"
-        redirectToProvider          = "azureactivedirectory"
-      }
-      identityProviders = {
-        azureActiveDirectory = {
-          enabled = true
-          registration = {
-            clientId                = azuread_application.ui.client_id
-            clientSecretSettingName = local.easy_auth_name
-            openIdIssuer            = "https://login.microsoftonline.com/${data.azurerm_client_config.current.tenant_id}/v2.0"
-          }
-          validation = {
-            allowedAudiences = ["api://${azuread_application.ui.client_id}", azuread_application.ui.client_id]
-          }
-          # Always show Entra's account picker so presenters can switch between demo users.
-          login = {
-            loginParameters = ["prompt=select_account"]
-          }
-        }
-      }
-      login = {
-        tokenStore = { enabled = false }
-      }
-    }
-  }
 }

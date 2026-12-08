@@ -4,7 +4,7 @@ A small but real **Agent-to-Agent (A2A)** demo: a React UI and a Python agent ru
 Azure Container Apps with Terraform and Entra ID sign-in.
 
 ```
-Browser ──Entra sign-in (Easy Auth)──► UI container (React + nginx) ──/api──► Runtime container (internal only)
+Browser ──MSAL sign-in, Bearer token──► UI container (React + nginx) ──/api──► Runtime container (internal only)
                                                                                Orchestrator ──A2A JSON-RPC──► EHR & Claims agent
                                                                                                          ├──► Clinical Trial Protocol agent
                                                                                                          └──► Census & CDC agent
@@ -23,6 +23,28 @@ patient context (age, sex, conditions, county FIPS) to the other agents as an **
 The UI's right-hand panel shows every A2A request and task event live.
 
 > All patient data is synthetic. Nothing in this demo is medical advice.
+
+## Identity and access (who can see what)
+
+1. **Sign-in:** the UI signs in with MSAL (Entra ID, auth code + PKCE, no secrets in the browser) and gets
+   an access token for this app's API scope `agents.access`. Only users assigned to the Entra app can sign in.
+2. **Every hop validates the token:** the runtime checks signature (Entra JWKS), issuer, audience, expiry and
+   scope on every `/api` call. The orchestrator forwards the token as `Authorization: Bearer` on every A2A
+   call, and **each agent validates it again**. A2A calls without a valid token get 401. Agent Cards
+   declare this as an OpenID Connect `securitySchemes` entry.
+3. **Authorization in code, not in the prompt:** the validated identity is bound to the request
+   (`app/auth.py`), and the EHR tools enforce it. The LLM never supplies or sees the identity.
+   - **Clinician** role: only patients on their care-team panel (`care_team` table). Other patients don't
+     exist for them; searches report how many results were withheld.
+   - **Researcher** role: no patient-level records; cohort searches return de-identified aggregates with
+     small cells (<5) suppressed.
+   - No role: denied.
+4. **Audit:** every allow/deny/filter decision is logged (`audit event=... user=<oid> roles=... patient=...`),
+   without clinical content.
+
+Roles are Entra **app roles** assigned in Terraform (`demo_users` = object id => role, `deployer_role`).
+All agents share one audience (one app registration), so the token is forwarded as-is; with separate
+app registrations per agent you'd use the On-Behalf-Of flow to get a token per agent instead.
 
 ## Run locally (no Azure needed)
 
@@ -73,8 +95,8 @@ cd .. && infra/scripts/deploy.sh               # builds images with ACR Tasks, t
 
 What gets created: resource group, Log Analytics + App Insights, user-assigned managed identity,
 ACR, Key Vault (RBAC), Azure OpenAI (keyless, managed identity only), Container Apps environment,
-`ca-<prefix>-runtime` (**internal ingress**), `ca-<prefix>-ui` (external, Entra ID Easy Auth), and an
-Entra app registration that only assigned users can sign in to.
+`ca-<prefix>-runtime` (**internal ingress**), `ca-<prefix>-ui` (external; static files only, every API
+call needs a token), and an Entra app registration (SPA + API, app roles) that only assigned users can sign in to.
 
 Before a live demo: `terraform apply -var image_tag=<tag> -var demo_mode=true` keeps one replica
 warm (no cold starts). Set it back to `false` afterwards.

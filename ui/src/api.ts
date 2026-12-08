@@ -1,4 +1,5 @@
-// Typed client for the agent runtime's /api endpoints.
+// Typed client for the agent runtime's /api endpoints. Every call carries the Entra access token.
+import { authHeaders } from './auth'
 
 export interface AgentSkill {
   id: string
@@ -24,9 +25,15 @@ export interface AgentInfo {
   card: AgentCard
 }
 
+/** Identity claims the runtime validated from the token (never the token itself). */
 export interface Me {
+  oid: string
   name: string
+  username: string
+  roles: string[]
+  scopes: string[]
   authenticated: boolean
+  expires_at?: number | null
 }
 
 export interface Health {
@@ -66,20 +73,17 @@ export interface LlmCallEvent {
 /** Events streamed from /api/chat (server-sent events). */
 export type ChatEvent =
   | { type: 'plan'; agents: string[]; reason: string }
-  | { type: 'a2a_request'; agent: string; agent_name: string; method: string; payload: unknown }
+  | { type: 'a2a_request'; agent: string; agent_name: string; method: string; payload: unknown; auth?: string }
   | { type: 'a2a_event'; agent: string; kind: string; state?: string; text?: string; payload: unknown }
   | { type: 'agent_result'; agent: string; agent_name: string; state: string; text: string; data?: unknown }
   | LlmCallEvent
+  | { type: 'auth'; user: Me; detail: string }
   | { type: 'answer'; text: string }
   | { type: 'error'; message: string; agent?: string }
   | { type: 'done' }
 
-// Entra ID (Azure AD) is the only identity provider; Container Apps built-in auth serves these routes.
-export const LOGIN_URL = '/.auth/login/aad?post_login_redirect_uri=/'
-export const LOGOUT_URL = '/.auth/logout?post_logout_redirect_uri=/'
-
 async function getJson<T>(url: string): Promise<T> {
-  const res = await fetch(url, { credentials: 'include' })
+  const res = await fetch(url, { headers: await authHeaders() })
   if (!res.ok) throw new Error(`${url}: ${res.status} ${await res.text()}`)
   return res.json() as Promise<T>
 }
@@ -87,18 +91,18 @@ async function getJson<T>(url: string): Promise<T> {
 export const api = {
   /** Signed-in user, or null when not signed in (401). */
   async me(): Promise<Me | null> {
-    const res = await fetch('/api/me', { credentials: 'include' })
+    const res = await fetch('/api/me', { headers: await authHeaders() })
     if (res.status === 401) return null
     if (!res.ok) throw new Error(`/api/me: ${res.status}`)
     return res.json() as Promise<Me>
   },
-  health: () => getJson<Health>('/api/health'),
+  health: async (): Promise<Health> => (await fetch('/api/health')).json(),
   agents: () => getJson<AgentInfo[]>('/api/agents'),
 
   async uploadProtocol(file: File): Promise<{ doc_id: string; filename: string; pages: number }> {
     const body = new FormData()
     body.append('file', file)
-    const res = await fetch('/api/protocols', { method: 'POST', body, credentials: 'include' })
+    const res = await fetch('/api/protocols', { method: 'POST', body, headers: await authHeaders() })
     if (!res.ok) throw new Error((await res.json().catch(() => null))?.detail ?? res.statusText)
     return res.json()
   },
@@ -111,9 +115,8 @@ export const api = {
   ): Promise<void> {
     const res = await fetch('/api/chat', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...(await authHeaders()) },
       body: JSON.stringify(req),
-      credentials: 'include',
       signal,
     })
     if (!res.ok || !res.body) throw new Error(`Chat failed: ${res.status} ${await res.text()}`)

@@ -1,4 +1,4 @@
-﻿"""Runtime settings, read from environment variables (or a local .env file)."""
+"""Runtime settings, read from environment variables (or a local .env file)."""
 
 from functools import lru_cache
 from pathlib import Path
@@ -32,8 +32,17 @@ class Settings(BaseSettings):
 
     http_timeout_seconds: float = 30.0
     log_level: str = "INFO"
-    # Reject /api calls without an Easy Auth identity header (set true in Azure).
+    # Entra ID: the app registration the browser gets access tokens for (audience) and its tenant.
+    # Leave empty for local development without sign-in.
+    entra_tenant_id: str = ""
+    entra_client_id: str = ""
+    # Reject /api and A2A calls without a valid bearer token (true in Azure).
     require_auth: bool = False
+    # Local development only (no token): roles of the built-in developer identity.
+    dev_user_roles: list[str] = ["Clinician"]
+    # Clinician object id -> care-team panel. Clinicians not listed get the default panel.
+    clinician_panels: dict[str, str] = {}
+    default_care_panel: str = "demo-clinic"
 
     @property
     def effective_llm_provider(self) -> str:

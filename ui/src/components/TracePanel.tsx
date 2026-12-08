@@ -13,7 +13,7 @@ function describe(e: ChatEvent): { agent: string; title: string; detail?: string
     case 'plan':
       return { agent: 'orchestrator', title: `Plan → ${e.agents.join(', ')}`, detail: e.reason }
     case 'a2a_request':
-      return { agent: e.agent, title: `→ ${e.method}`, detail: `to ${e.agent_name}` }
+      return { agent: e.agent, title: `→ ${e.method}`, detail: `to ${e.agent_name}${e.auth ? ` · ${e.auth}` : ''}` }
     case 'a2a_event':
       return {
         agent: e.agent,
@@ -22,6 +22,12 @@ function describe(e: ChatEvent): { agent: string; title: string; detail?: string
       }
     case 'agent_result':
       return { agent: e.agent, title: `✓ result (${e.state})`, detail: e.data ? 'includes structured data part' : undefined }
+    case 'auth':
+      return {
+        agent: 'orchestrator',
+        title: `🔐 Identity: ${e.user.name}`,
+        detail: `roles: ${e.user.roles.join(', ') || 'none'} · ${e.detail}`,
+      }
     case 'llm_call':
       return { agent: e.agent, title: `◆ LLM call · ${e.step}`, detail: llmSummary(e) }
     case 'answer':
@@ -62,7 +68,7 @@ export function TracePanel({ entries, onClear }: { entries: TraceEntry[]; onClea
           const d = describe(t.event)
           const style = AGENT_STYLES[d.agent] ?? AGENT_STYLES.orchestrator
           const isLlm = t.event.type === 'llm_call'
-          const payload = isLlm ? t.event : 'payload' in t.event ? t.event.payload : t.event.type === 'agent_result' ? t.event.data : undefined
+          const payload = isLlm ? t.event : t.event.type === 'auth' ? t.event.user : 'payload' in t.event ? t.event.payload : t.event.type === 'agent_result' ? t.event.data : undefined
           return (
             <li key={t.id} className="relative border-l-2 border-slate-200 pb-3 pl-4">
               <span className={`absolute -left-[5px] top-1 h-2 w-2 rounded-full ${style.dot}`} />

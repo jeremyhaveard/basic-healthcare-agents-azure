@@ -100,6 +100,29 @@ INDEXES = [
 ]
 
 
+# Demo care-team panel (relationship-based access): clinicians may only open records of patients on
+# their panel. The UI's scenario patients are on it; the rest of the panel is a fixed, deterministic
+# pick of living patients, so most of the dataset is *off* the panel and access checks are visible.
+DEMO_PANEL = "demo-clinic"
+PANEL_NAMED = [("Ashton", "Crist"), ("Lani", "Schaefer"), ("Neil", "Keeling")]
+PANEL_EXTRA = 12
+
+
+def build_care_team(con: sqlite3.Connection) -> None:
+    con.execute("DROP TABLE IF EXISTS care_team")
+    con.execute("CREATE TABLE care_team (panel TEXT NOT NULL, patient_id TEXT NOT NULL, "
+                "PRIMARY KEY (panel, patient_id))")
+    ids: list[str] = []
+    for first, last in PANEL_NAMED:
+        ids += [r[0] for r in con.execute(
+            "SELECT id FROM patients WHERE first LIKE ? AND last LIKE ?", (f"{first}%", f"{last}%"))]
+    ids += [r[0] for r in con.execute(
+        "SELECT id FROM patients WHERE deathdate IS NULL ORDER BY id LIMIT ?", (PANEL_EXTRA + len(ids),))
+        if r[0] not in ids][:PANEL_EXTRA]
+    con.executemany("INSERT OR IGNORE INTO care_team VALUES (?, ?)", [(DEMO_PANEL, i) for i in ids])
+    print(f"  care_team      {len(ids):>8,} patients on panel '{DEMO_PANEL}'")
+
+
 def load(zip_path: Path, db_path: Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = db_path.with_suffix(".tmp")
@@ -133,6 +156,7 @@ def load(zip_path: Path, db_path: Path) -> None:
     )
     for stmt in INDEXES:
         con.execute(stmt)
+    build_care_team(con)
     con.commit()
     con.execute("VACUUM")
     con.close()
@@ -145,8 +169,16 @@ def main() -> None:
     p.add_argument("--zip", type=Path, help="local Synthea CSV zip (default: download)")
     p.add_argument("--db", type=Path, default=DEFAULT_DB)
     p.add_argument("--url", default=SYNTHEA_CSV_URL)
+    p.add_argument("--care-team-only", action="store_true",
+                   help="only (re)build the care_team table in an existing database")
     args = p.parse_args()
 
+    if args.care_team_only:
+        con = sqlite3.connect(args.db)
+        build_care_team(con)
+        con.commit()
+        con.close()
+        return
     if args.zip:
         load(args.zip, args.db)
         return

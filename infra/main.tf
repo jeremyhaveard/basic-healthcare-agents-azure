@@ -99,13 +99,6 @@ resource "azurerm_key_vault_secret" "census" {
   depends_on   = [azurerm_role_assignment.kv_deployer]
 }
 
-resource "azurerm_key_vault_secret" "easy_auth" {
-  name         = "entra-client-secret"
-  value        = azuread_application_password.ui.value
-  key_vault_id = azurerm_key_vault.main.id
-  depends_on   = [azurerm_role_assignment.kv_deployer]
-}
-
 # ---------------------------------------------------------------- azure openai
 resource "azurerm_cognitive_account" "openai" {
   name                  = "oai-${local.name}"

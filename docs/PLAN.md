@@ -5,7 +5,7 @@
 ## 1. Architecture
 
 ```
- User â”€â”€â–º Entra ID sign-in (Container Apps built-in auth / "Easy Auth")
+ User â”€â”€â–º Entra ID sign-in (MSAL in the SPA; bearer token validated by runtime and every A2A agent)
             â”‚
  â”Œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â–¼â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”  /api (proxy)  â”Œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”
  â”‚ ca-ui  (external)       â”œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â–ºâ”‚ ca-runtime  (INTERNAL ingress only)       â”‚
@@ -82,7 +82,7 @@ runtime/
   Dockerfile, pyproject.toml
 infra/              Terraform: providers, backend, rg, acr, law/appi, kv, openai, identity,
                     entra app reg, cae, container apps, outputs, variables, terraform.tfvars.example
-docker-compose.yml  local dev (no Easy Auth locally; fake principal header)
+docker-compose.yml  local dev (no sign-in locally; developer identity with DEV_USER_ROLES)
 .github/workflows/  build â†’ push ACR â†’ terraform apply (OIDC federated credential, no secrets)
 ```
 

@@ -21,13 +21,14 @@ from typing import Any
 import httpx
 from google.protobuf.json_format import MessageToDict
 
-from a2a.client import ClientConfig, ClientFactory
+from a2a.client import ClientCallContext, ClientConfig, ClientFactory
 from a2a.client.card_resolver import parse_agent_card
 from a2a.helpers.proto_helpers import new_data_part, new_text_part
 from a2a.types import AgentCard, Message, Role, SendMessageRequest
 from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
 
 from app.agents.a2a_server import LLM_TRACE_TYPE
+from app.auth import current_user
 from app.config import get_settings
 from app.llm import get_llm
 
@@ -101,11 +102,17 @@ class Orchestrator:
         message = Message(role=Role.ROLE_USER, message_id=uuid.uuid4().hex, parts=parts,
                           context_id=context_id or "")
         request = SendMessageRequest(message=message)
+        # Forward the signed-in user's Entra token: the agent validates it and enforces access itself.
+        user = current_user.get()
+        headers = {"Authorization": f"Bearer {user.token}"} if user and user.token else {}
         await emit({"type": "a2a_request", "agent": slug, "agent_name": agent.card.name,
-                    "method": "SendStreamingMessage", "payload": MessageToDict(request)})
+                    "method": "SendStreamingMessage", "payload": MessageToDict(request),
+                    "auth": "Authorization: Bearer <Entra access token, forwarded>" if headers
+                            else "none (local dev identity)"})
 
         result = AgentCallResult(slug=slug)
-        async for event in agent.client.send_message(request):
+        call_context = ClientCallContext(service_parameters=headers) if headers else None
+        async for event in agent.client.send_message(request, context=call_context):
             kind = event.WhichOneof("payload")
             raw = MessageToDict(event)
             summary: dict[str, Any] = {"type": "a2a_event", "agent": slug, "kind": kind, "payload": raw}

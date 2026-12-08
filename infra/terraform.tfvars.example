@@ -4,8 +4,12 @@ prefix          = "hca2a"
 location        = "eastus2"
 openai_location = "eastus2"
 
-# Users (Entra object ids) allowed to sign in, besides you.
-demo_user_object_ids = []
+# Users allowed to sign in besides you: Entra object id => app role (Clinician | Researcher).
+demo_users = {
+  # "00000000-0000-0000-0000-000000000000" = "Clinician"
+}
+# Your own role (you are always allowed to sign in).
+deployer_role = "Researcher"
 
 # Optional: free key from https://api.census.gov/data/key_signup.html
 # census_api_key = ""

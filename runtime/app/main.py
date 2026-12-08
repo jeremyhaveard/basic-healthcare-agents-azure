@@ -1,16 +1,16 @@
 """Agent runtime entry point.
 
 Routes:
-  /agents/<slug>/.well-known/agent-card.json   A2A Agent Card (per agent)
-  /agents/<slug>/                               A2A JSON-RPC endpoint (per agent)
+  /agents/<slug>/.well-known/agent-card.json   A2A Agent Card (per agent, public)
+  /agents/<slug>/                               A2A JSON-RPC endpoint (per agent, Entra bearer token)
   /api/chat                                     UI chat -> orchestrator, streamed as SSE
-  /api/agents, /api/me, /api/protocols, /api/health
+  /api/agents, /api/me, /api/protocols          Entra bearer token required
+  /api/health, /api/auth-config                 public
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import logging
 import os
@@ -21,6 +21,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app import protocols
+from app.auth import REQUIRED_SCOPE, AuthError, UserContext, audit, authenticate, current_user
 from app.agents.a2a_server import build_agent_app
 from app.agents.ehr import EhrClaimsAgent
 from app.agents.pophealth import PopulationHealthAgent
@@ -51,33 +52,15 @@ for slug, agent in AGENTS.items():
 
 
 # ---------------------------------------------------------------- identity
-class User(BaseModel):
-    name: str
-    id: str | None = None
-    authenticated: bool
-
-
-def current_user(request: Request) -> User:
-    """Identity from Azure Container Apps built-in auth (Easy Auth), forwarded by the UI's nginx.
-
-    Easy Auth validates the Entra ID sign-in on the UI app and injects these headers. The runtime
-    has internal-only ingress, so only the UI container can reach it.
-    """
-    name = request.headers.get("x-ms-client-principal-name")
-    if name:
-        return User(name=name, id=request.headers.get("x-ms-client-principal-id"), authenticated=True)
-    principal = request.headers.get("x-ms-client-principal")
-    if principal:
-        try:
-            claims = json.loads(base64.b64decode(principal))
-            name = next((c["val"] for c in claims.get("claims", []) if c["typ"] in ("name", "preferred_username")), None)
-            if name:
-                return User(name=name, authenticated=True)
-        except (ValueError, KeyError):
-            pass
-    if settings.require_auth:
-        raise HTTPException(401, "Not signed in")
-    return User(name="local developer", authenticated=False)
+async def get_user(request: Request) -> UserContext:
+    """Validates the Entra ID bearer token (sent by the UI via MSAL) and binds the user to this request."""
+    try:
+        user = await authenticate(request.headers.get("authorization"))
+    except AuthError as exc:
+        audit("api_denied", path=request.url.path, reason=str(exc).replace(" ", "_")[:80])
+        raise HTTPException(401, str(exc), headers={"WWW-Authenticate": "Bearer"}) from exc
+    current_user.set(user)
+    return user
 
 
 # --------------------------------------------------------------------- API
@@ -87,20 +70,28 @@ async def health() -> dict[str, Any]:
             "ehr_db": settings.synthea_db_path.exists()}
 
 
+@app.get("/api/auth-config")
+async def auth_config() -> dict[str, Any]:
+    """Public: what the browser needs to sign in with MSAL (no secrets)."""
+    tenant, client = settings.entra_tenant_id, settings.entra_client_id
+    return {"enabled": bool(tenant and client), "tenant_id": tenant, "client_id": client,
+            "scopes": [f"api://{client}/{REQUIRED_SCOPE}"] if client else []}
+
+
 @app.get("/api/me")
-async def me(user: User = Depends(current_user)) -> User:
-    return user
+async def me(user: UserContext = Depends(get_user)) -> dict[str, Any]:
+    return user.public_claims()
 
 
 @app.get("/api/agents")
-async def list_agents(_: User = Depends(current_user)) -> list[dict[str, Any]]:
+async def list_agents(_: UserContext = Depends(get_user)) -> list[dict[str, Any]]:
     """Agent Cards as discovered over HTTP by the orchestrator."""
     agents = await get_orchestrator().agents()
     return [{"slug": a.slug, "card": a.card_json} for a in agents.values()]
 
 
 @app.post("/api/protocols")
-async def upload_protocol(file: UploadFile = File(...), _: User = Depends(current_user)) -> dict[str, Any]:
+async def upload_protocol(file: UploadFile = File(...), _: UserContext = Depends(get_user)) -> dict[str, Any]:
     if not (file.filename or "").lower().endswith(".pdf"):
         raise HTTPException(400, "Only PDF files are supported")
     try:
@@ -119,13 +110,13 @@ class ChatRequest(BaseModel):
 
 
 @app.post("/api/chat")
-async def chat(req: ChatRequest, user: User = Depends(current_user)) -> StreamingResponse:
+async def chat(req: ChatRequest, user: UserContext = Depends(get_user)) -> StreamingResponse:
     if req.target != "auto" and req.target not in AGENT_SLUGS:
         raise HTTPException(400, f"Unknown target {req.target}")
     message = req.message
     if req.protocol_doc_id:
         message += f"\n\n(Uploaded protocol document id: {req.protocol_doc_id})"
-    log.info("chat user=%s target=%s", user.name, req.target)  # never log prompt bodies
+    audit("chat", target=req.target)  # never log prompt bodies
 
     queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
@@ -133,6 +124,11 @@ async def chat(req: ChatRequest, user: User = Depends(current_user)) -> Streamin
         await queue.put(event)
 
     async def worker() -> None:
+        current_user.set(user)  # the streaming task may run outside the request's context
+        await emit({"type": "auth", "user": user.public_claims(),
+                    "detail": ("Entra ID access token validated by the runtime (signature, issuer, audience, "
+                               "expiry, scope) and forwarded as a bearer token on every A2A call")
+                              if user.token else "Local development identity (sign-in not configured)"})
         try:
             answer = await get_orchestrator().run(message, emit, target=req.target)
             await emit({"type": "answer", "text": answer})
